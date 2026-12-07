@@ -1,0 +1,291 @@
+id: s2_icp_companies
+namespace: forestleads.leadgen
+
+description: |
+  Stage 2 of the lead-enrichment pipeline. Takes the next batch of companies of a list whose website was scraped
+  successfully (scrape_status = OK) and that have no ICP result yet (icp_status is null), asks
+  forestleads.tools.check_icp_fit whether each one is an ICP fit, and saves the result on the same row of
+  the results table (variable results_table) as soon as that company finishes.
+  icp_status is OK when the tool returned ok = true (icp_fit true or false), ERROR when the tool failed or Jev failed.
+  A Jev failure is never saved as "not a fit": it stays ERROR and is picked again when retry_errors is true.
+  Only one batch runs at a time (flow concurrency 1, extra runs wait in the queue).
+  The site text (up to about 30,000 characters) is not put in the Loop values: the Loop holds only company id,
+  domain and name, and each iteration reads its own site_text with a small query.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s2
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to process (enrich_companies.list_id).
+
+  - id: batch_size
+    type: INT
+    defaults: 200
+    description: Maximum number of companies to check in this run.
+
+  - id: concurrency
+    type: INT
+    defaults: 4
+    description: How many companies are checked at the same time (keep at 4 or below; Jev rate-limits at about 8).
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, companies whose saved icp_status is ERROR are picked again.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  # Results table. Change it here only (the name is put into the SQL text from this flow variable; it is not user input).
+  results_table: public.enrich_companies
+
+tasks:
+  # Step 1. Pick the next batch: scraped-OK rows with no ICP result yet (plus ICP ERROR rows when retry_errors is true),
+  # oldest scrape first. Only small fields are picked (no site text).
+  - id: pick_companies
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
+    sql: |
+      SELECT company_id, domain, company
+      FROM {{ vars.results_table }}
+      WHERE list_id = CAST(:list_id AS bigint)
+        AND scrape_status = 'OK'
+        AND (icp_status IS NULL
+             OR (CAST(:retry_errors AS boolean) AND icp_status = 'ERROR'))
+      ORDER BY scrape_started_at, company_id
+      LIMIT CAST(:batch_size AS integer)
+
+  # Step 2. Check each picked company and save its ICP result straight away. Iterations run in parallel up to `concurrency`.
+  - id: check_each_company
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    values: "{{ outputs.pick_companies.rows | toJson }}"
+    concurrencyLimit: "{{ inputs.concurrency }}"
+    transmitFailed: false
+    tasks:
+      - id: mark_start
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - started
+        script: |
+          (function() {
+          return {started: new Date().toISOString()};
+          })
+
+      # This iteration's own site text. A single space stands in for a missing text, so the tool answers
+      # "no readable website text" instead of failing on an empty required input.
+      - id: fetch_text
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          company_id: "{{ fromJson(item.value).company_id }}"
+        sql: |
+          SELECT COALESCE(NULLIF(btrim(site_text), ''), ' ') AS site_text
+          FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND company_id = CAST(:company_id AS bigint)
+
+      - id: run_check
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.tools
+        flowId: check_icp_fit
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        timeout: PT5M
+        inputs:
+          company: "{{ (fromJson(item.value).company ?? fromJson(item.value).domain) }}"
+          domain: "{{ fromJson(item.value).domain }}"
+          site_text: "{{ outputs.fetch_text.row.site_text }}"
+
+      - id: build_row
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - company_id
+          - status
+          - fit
+          - confidence
+          - gate
+          - reason
+          - primary_service
+          - answers_json
+          - cost_usd
+          - error
+          - started
+          - finished
+        script: |
+          (function() {
+          var COMPANY_ID = {{ fromJson(item.value).company_id | toJson }};
+          var STATE = {{ (outputs.run_check.state ?? null) | toJson }};
+          var EXEC = {{ (outputs.run_check.executionId ?? null) | toJson }};
+          var OK = {{ (outputs.run_check.outputs.ok ?? null) | toJson }};
+          var FIT = {{ (outputs.run_check.outputs.icp_fit ?? null) | toJson }};
+          var CONF = {{ (outputs.run_check.outputs.confidence ?? null) | toJson }};
+          var GATE = {{ (outputs.run_check.outputs.gate_stopped ?? null) | toJson }};
+          var REASON = {{ (outputs.run_check.outputs.reason ?? null) | toJson }};
+          var SERVICE = {{ (outputs.run_check.outputs.primary_service ?? null) | toJson }};
+          var ANSWERS = {{ (outputs.run_check.outputs.answers_json ?? null) | toJson }};
+          var COST = {{ (outputs.run_check.outputs.cost_usd ?? null) | toJson }};
+          var ERR = {{ (outputs.run_check.outputs.error ?? null) | toJson }};
+          var STARTED = {{ outputs.mark_start.outputs.started | toJson }};
+
+          function str(v) { return (v === null || v === undefined) ? '' : String(v); }
+          // PostgreSQL text cannot hold the NUL character.
+          function clean(v) { return str(v).replace(/\u0000/g, ''); }
+          function bool(v) {
+            if (v === true || v === 'true') return true;
+            if (v === false || v === 'false') return false;
+            return null;
+          }
+          function numStr(v, digits) {
+            if (v === null || v === undefined || v === '' || isNaN(Number(v))) return '';
+            return Number(v).toFixed(digits);
+          }
+
+          var okFlag = bool(OK);
+          var fit = bool(FIT);
+          var stateBad = (STATE !== null) && ['SUCCESS', 'WARNING'].indexOf(String(STATE)) < 0;
+          var status, error;
+          if (stateBad || okFlag === null) {
+            status = 'ERROR';
+            error = 'check_icp_fit subflow ended ' + (STATE === null ? 'without a state' : STATE) +
+                    (okFlag === null ? ' and returned no outputs' : '') + (EXEC ? ' (execution ' + EXEC + ')' : '');
+          } else if (okFlag === false || fit === null) {
+            status = 'ERROR';
+            error = clean(ERR) || 'check_icp_fit returned ok=false without an error text';
+          } else {
+            status = 'OK';
+            error = '';
+          }
+
+          var isOk = (status === 'OK');
+          return {
+            company_id: String(COMPANY_ID),
+            status: status,
+            fit: isOk ? String(fit) : '',
+            confidence: isOk ? numStr(CONF, 3) : '',
+            gate: isOk ? clean(GATE) : '',
+            reason: isOk ? clean(REASON).slice(0, 2000) : '',
+            primary_service: isOk ? clean(SERVICE).slice(0, 500) : '',
+            answers_json: isOk ? clean(ANSWERS) : '',
+            cost_usd: numStr(COST, 6),
+            error: error.slice(0, 2000),
+            started: String(STARTED),
+            finished: new Date().toISOString()
+          };
+          })
+
+      - id: save_row
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          batch_id: "{{ execution.id }}"
+          company_id: "{{ outputs.build_row.outputs.company_id }}"
+          status: "{{ outputs.build_row.outputs.status }}"
+          fit: "{{ outputs.build_row.outputs.fit }}"
+          confidence: "{{ outputs.build_row.outputs.confidence }}"
+          gate: "{{ outputs.build_row.outputs.gate }}"
+          reason: "{{ outputs.build_row.outputs.reason }}"
+          primary_service: "{{ outputs.build_row.outputs.primary_service }}"
+          answers: "{{ outputs.build_row.outputs.answers_json }}"
+          cost_usd: "{{ outputs.build_row.outputs.cost_usd }}"
+          error: "{{ outputs.build_row.outputs.error }}"
+          started: "{{ outputs.build_row.outputs.started }}"
+          finished: "{{ outputs.build_row.outputs.finished }}"
+        sql: |
+          UPDATE {{ vars.results_table }} SET
+            icp_status = :status,
+            icp_fit = CAST(NULLIF(:fit, '') AS boolean),
+            icp_confidence = CAST(NULLIF(:confidence, '') AS numeric),
+            icp_gate = NULLIF(:gate, ''),
+            icp_reason = NULLIF(:reason, ''),
+            icp_primary_service = NULLIF(:primary_service, ''),
+            icp_answers = CAST(NULLIF(:answers, '') AS jsonb),
+            icp_cost_usd = CAST(NULLIF(:cost_usd, '') AS numeric),
+            icp_error = NULLIF(:error, ''),
+            icp_batch_id = :batch_id,
+            icp_started_at = CAST(:started AS timestamptz),
+            icp_finished_at = CAST(:finished AS timestamptz),
+            updated_at = now()
+          WHERE list_id = CAST(:list_id AS bigint) AND company_id = CAST(:company_id AS bigint)
+
+  # Step 3. Summarize this batch from the saved rows: fit / not fit / error counts, cost, and how many scraped-OK
+  # companies of the list still have no ICP result.
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_id: "{{ execution.id }}"
+    sql: |
+      SELECT
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND icp_batch_id = :batch_id
+            AND icp_status = 'OK' AND icp_fit IS TRUE) AS fit_count,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND icp_batch_id = :batch_id
+            AND icp_status = 'OK' AND icp_fit IS NOT TRUE) AS not_fit_count,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND icp_batch_id = :batch_id
+            AND icp_status = 'ERROR') AS error_count,
+        (SELECT CAST(COALESCE(sum(icp_cost_usd), 0) AS double precision) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND icp_batch_id = :batch_id) AS cost_usd,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND scrape_status = 'OK' AND icp_status IS NULL) AS remaining
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Batch {{ execution.id }}: picked {{ outputs.pick_companies.size }},
+      fit {{ outputs.summarize.row.fit_count }}, not fit {{ outputs.summarize.row.not_fit_count }},
+      ERROR {{ outputs.summarize.row.error_count }},
+      cost USD {{ outputs.summarize.row.cost_usd }},
+      remaining (no ICP result yet) {{ outputs.summarize.row.remaining }}.
+
+outputs:
+  - id: picked
+    type: INT
+    value: "{{ outputs.pick_companies.size }}"
+
+  - id: fit_count
+    type: INT
+    value: "{{ outputs.summarize.row.fit_count }}"
+
+  - id: not_fit_count
+    type: INT
+    value: "{{ outputs.summarize.row.not_fit_count }}"
+
+  - id: error_count
+    type: INT
+    value: "{{ outputs.summarize.row.error_count }}"
+
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.summarize.row.cost_usd }}"
+
+  - id: remaining
+    type: INT
+    value: "{{ outputs.summarize.row.remaining }}"

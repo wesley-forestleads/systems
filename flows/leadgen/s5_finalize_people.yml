@@ -1,0 +1,174 @@
+id: s5_finalize_people
+namespace: forestleads.leadgen
+
+description: |
+  Stage 5 of the lead-enrichment pipeline. SQL only, no paid calls, safe to run again and again.
+  Gives every person of the work set (list_members of the list and bucket, minus people on list 80) a final status
+  in public.enrich_people, worked out from the saved results of stages 1 to 4:
+    READY    = the person has a final_email (email_status OK), a first name, and the company has a personalization
+               and a variable_1 (pers_status OK).
+    STOPPED  = the first of these that applies: "site unreadable" (scrape STOPPED), "not a fit (<gate>)"
+               (icp OK and icp_fit false), "no sendable email (<stop_reason>)" (email STOPPED), "no first name".
+    NULL     = everything else (not finished yet, or an ERROR that should be retried). Errors are never marked STOPPED.
+  Only final_status, final_reason, finalized_at, company_id and updated_at are written. The email columns are never touched.
+  A person gets a new row only when the result is READY or STOPPED, so people who are still pending are not given an
+  empty row. A row is only rewritten when its status, reason or company changed.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s5
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to finalize (list_members.list_id).
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Only people in this bucket of the list.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  people_table: public.enrich_people
+  companies_table: public.enrich_companies
+
+tasks:
+  # Step 1. One set-based upsert. The CTE "calc" works out the new status of every person of the work set.
+  - id: finalize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      WITH base AS (
+        SELECT DISTINCT ON (lm.contact_id) lm.contact_id, ct.company_id, ct.first_name
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+          AND lm.bucket = :bucket
+          AND NOT EXISTS (
+            SELECT 1 FROM public.list_members x
+            WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
+          )
+        ORDER BY lm.contact_id
+      ),
+      calc AS (
+        SELECT b.contact_id, b.company_id, (p.contact_id IS NOT NULL) AS has_row,
+          CASE
+            WHEN c.scrape_status = 'STOPPED' THEN 'STOPPED'
+            WHEN c.icp_status = 'OK' AND c.icp_fit = false THEN 'STOPPED'
+            WHEN p.email_status = 'STOPPED' THEN 'STOPPED'
+            WHEN btrim(COALESCE(b.first_name, '')) = '' THEN 'STOPPED'
+            WHEN p.email_status = 'OK' AND btrim(COALESCE(p.final_email, '')) <> ''
+                 AND c.pers_status = 'OK'
+                 AND btrim(COALESCE(c.personalization, '')) <> ''
+                 AND btrim(COALESCE(c.variable_1, '')) <> '' THEN 'READY'
+            ELSE NULL
+          END AS new_status,
+          CASE
+            WHEN c.scrape_status = 'STOPPED' THEN 'site unreadable'
+            WHEN c.icp_status = 'OK' AND c.icp_fit = false
+              THEN 'not a fit' || CASE WHEN btrim(COALESCE(c.icp_gate, '')) <> '' THEN ' (' || btrim(c.icp_gate) || ')' ELSE '' END
+            WHEN p.email_status = 'STOPPED'
+              THEN 'no sendable email' || CASE WHEN btrim(COALESCE(p.stop_reason, '')) <> '' THEN ' (' || btrim(p.stop_reason) || ')' ELSE '' END
+            WHEN btrim(COALESCE(b.first_name, '')) = '' THEN 'no first name'
+            ELSE NULL
+          END AS new_reason
+        FROM base b
+        LEFT JOIN {{ vars.people_table }} p
+          ON p.list_id = CAST(:list_id AS bigint) AND p.contact_id = b.contact_id
+        LEFT JOIN {{ vars.companies_table }} c
+          ON c.list_id = CAST(:list_id AS bigint) AND c.company_id = b.company_id
+      )
+      INSERT INTO {{ vars.people_table }} AS t (list_id, contact_id, company_id, final_status, final_reason, finalized_at, updated_at)
+      SELECT CAST(:list_id AS bigint), k.contact_id, k.company_id, k.new_status, k.new_reason,
+             CASE WHEN k.new_status IS NULL THEN NULL ELSE now() END, now()
+      FROM calc k
+      WHERE k.has_row OR k.new_status IS NOT NULL
+      ON CONFLICT (list_id, contact_id) DO UPDATE SET
+        company_id = EXCLUDED.company_id,
+        final_status = EXCLUDED.final_status,
+        final_reason = EXCLUDED.final_reason,
+        finalized_at = EXCLUDED.finalized_at,
+        updated_at = now()
+      WHERE t.final_status IS DISTINCT FROM EXCLUDED.final_status
+         OR t.final_reason IS DISTINCT FROM EXCLUDED.final_reason
+         OR t.company_id IS DISTINCT FROM EXCLUDED.company_id
+
+  # Step 2. Count from the saved rows (not from memory).
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      WITH base AS (
+        SELECT DISTINCT ON (lm.contact_id) lm.contact_id
+        FROM public.list_members lm
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+          AND lm.bucket = :bucket
+          AND NOT EXISTS (
+            SELECT 1 FROM public.list_members x
+            WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
+          )
+        ORDER BY lm.contact_id
+      ),
+      j AS (
+        SELECT b.contact_id, p.final_status, p.final_reason
+        FROM base b
+        LEFT JOIN {{ vars.people_table }} p
+          ON p.list_id = CAST(:list_id AS bigint) AND p.contact_id = b.contact_id
+      ),
+      reasons AS (
+        SELECT final_reason, count(*) AS n FROM j WHERE final_status = 'STOPPED' GROUP BY final_reason
+      )
+      SELECT
+        (SELECT count(*) FROM j) AS people_total,
+        (SELECT count(*) FROM j WHERE final_status = 'READY') AS ready,
+        (SELECT count(*) FROM j WHERE final_status = 'STOPPED') AS stopped,
+        (SELECT count(*) FROM j WHERE final_status IS NULL) AS pending,
+        COALESCE((SELECT CAST(json_object_agg(COALESCE(final_reason, 'unknown'), n ORDER BY n DESC) AS text) FROM reasons), '{}') AS stop_reasons_json
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Finalized list {{ inputs.list_id }} ({{ inputs.bucket }}): people {{ outputs.summarize.row.people_total }},
+      READY {{ outputs.summarize.row.ready }}, STOPPED {{ outputs.summarize.row.stopped }},
+      pending {{ outputs.summarize.row.pending }}. Stop reasons: {{ outputs.summarize.row.stop_reasons_json }}
+
+outputs:
+  - id: ready
+    type: INT
+    value: "{{ outputs.summarize.row.ready }}"
+
+  - id: stopped
+    type: INT
+    value: "{{ outputs.summarize.row.stopped }}"
+
+  - id: pending
+    type: INT
+    value: "{{ outputs.summarize.row.pending }}"
+
+  - id: people_total
+    type: INT
+    value: "{{ outputs.summarize.row.people_total }}"
+
+  - id: stop_reasons_json
+    type: JSON
+    value: "{{ outputs.summarize.row.stop_reasons_json }}"

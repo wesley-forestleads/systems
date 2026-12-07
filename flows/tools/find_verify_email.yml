@@ -1,0 +1,345 @@
+id: find_verify_email
+namespace: forestleads.tools
+
+description: |
+  Find and verify one person's work email. Copies the rules of the Bitscale grid.
+  1. Apollo email present: verify it with Bouncer.
+  2. Apollo email empty: find an email with TryKitt (full name, company domain, LinkedIn URL), then verify the found email with Bouncer.
+  3. final_email = Apollo email if Bouncer says deliverable, else TryKitt email if Bouncer says deliverable, else empty.
+  4. Kept on purpose: an Apollo email that Bouncer grades risky, undeliverable or unknown does NOT fall back to TryKitt.
+  Only the exact verdict "deliverable" counts as sendable. Accept-all domains can come back "deliverable";
+  the flag is_accept_all is surfaced but the rule is not changed.
+  Never fails the execution on a provider error or timeout: it returns final_email empty and a stop_reason.
+  stop_reason: empty, or one of: apollo email not deliverable, no email found, found email not deliverable,
+  missing name or domain, bouncer failed, trykitt failed.
+  Tested live 2026-12-06 (see revision notes).
+  Secrets: BOUNCER_API_KEY, TRYKITT_API_KEY (own_key route), TREG_TOKEN (treg route only).
+
+variables:
+  # own_key = TryKitt API with TRYKITT_API_KEY (default). treg = treg.to/call/trykitt.people.email.find with TREG_TOKEN.
+  trykitt_route: own_key
+  # Prices used for cost_usd. Bouncer: smallest pay-as-you-go pack, $8 per 1,000 credits (larger packs go down to $0.002).
+  # TryKitt: $0.005 per found email, a miss is free.
+  bouncer_usd_per_call: "0.008"
+  trykitt_usd_per_find: "0.005"
+  # Full name: the full_name input, or first and last name joined.
+  full_name: "{{ (inputs.full_name | trim) != '' ? (inputs.full_name | trim) : (((inputs.first_name | trim) ~ ' ' ~ (inputs.last_name | trim)) | trim) }}"
+
+inputs:
+  - id: first_name
+    type: STRING
+    defaults: ""
+    description: Person's first name.
+
+  - id: last_name
+    type: STRING
+    defaults: ""
+    description: Person's last name.
+
+  - id: full_name
+    type: STRING
+    defaults: ""
+    description: Full name. If empty it is built from first and last name.
+
+  - id: domain
+    type: STRING
+    defaults: ""
+    description: Company website domain, for example example.com.
+
+  - id: linkedin_url
+    type: STRING
+    defaults: ""
+    description: The person's LinkedIn URL. May be empty.
+
+  - id: apollo_email
+    type: STRING
+    defaults: ""
+    description: Email from Apollo. May be empty.
+
+tasks:
+  # Step 1. Verify the Apollo email with Bouncer (GET /v1.1/email/verify?email=..., key in x-api-key header).
+  # Same request as the Bitscale grid: only the email query param, no timeout param.
+  # Runs only when apollo_email is not blank. Query values are encoded by the params property.
+  - id: verify_apollo_email
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ (inputs.apollo_email | trim) != '' }}"
+    uri: https://api.usebouncer.com/v1.1/email/verify
+    method: GET
+    headers:
+      x-api-key: "{{ secret('BOUNCER_API_KEY') }}"
+    params:
+      email: "{{ inputs.apollo_email | trim }}"
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT35S
+    timeout: PT45S
+    allowFailure: true
+
+  # Step 2. Find an email with TryKitt, own-key route (default). Synchronous (realtime true).
+  # Runs only when apollo_email is blank, there is a name and a domain, and trykitt_route is own_key.
+  - id: find_email
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ (inputs.apollo_email | trim) == '' and render(vars.full_name) != '' and (inputs.domain | trim) != '' and vars.trykitt_route == 'own_key' }}"
+    uri: https://api.trykitt.ai/job/find_email
+    method: POST
+    contentType: application/json
+    headers:
+      x-api-key: "{{ secret('TRYKITT_API_KEY') }}"
+    body: |
+      {{ ((inputs.linkedin_url | trim) != ''
+        ? {"fullName": render(vars.full_name), "domain": (inputs.domain | trim), "linkedinStandardProfileURL": (inputs.linkedin_url | trim), "realtime": true}
+        : {"fullName": render(vars.full_name), "domain": (inputs.domain | trim), "realtime": true}) | toJson }}
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT45S
+    timeout: PT60S
+    allowFailure: true
+
+  # Step 2b. Same find, treg route (about $0.005 per found email, no TryKitt key needed).
+  # Runs only when trykitt_route is treg. Same conditions as Step 2.
+  - id: find_email_treg
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ (inputs.apollo_email | trim) == '' and render(vars.full_name) != '' and (inputs.domain | trim) != '' and vars.trykitt_route == 'treg' }}"
+    uri: https://treg.to/call/trykitt.people.email.find
+    method: POST
+    contentType: application/json
+    headers:
+      X-Treg-Token: "{{ secret('TREG_TOKEN') }}"
+    body: |
+      {{ ((inputs.linkedin_url | trim) != ''
+        ? {"fullName": render(vars.full_name), "domain": (inputs.domain | trim), "linkedinStandardProfileURL": (inputs.linkedin_url | trim), "realtime": true}
+        : {"fullName": render(vars.full_name), "domain": (inputs.domain | trim), "realtime": true}) | toJson }}
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT45S
+    timeout: PT60S
+    allowFailure: true
+
+  # Step 3. Pull the email out of TryKitt's reply (from whichever route ran), plus its own validity and cost.
+  # A miss is email = "no-results-found" (not a failure). A failure is no reply, a bad status code or no email field.
+  - id: read_found_email
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - ran
+      - failed
+      - has_email
+      - email
+      - validity
+      - cost_usd
+    script: |
+      (function() {
+      var APOLLO = {{ inputs.apollo_email | toJson }};
+      var NAME = {{ render(vars.full_name) | toJson }};
+      var DOMAIN = {{ inputs.domain | toJson }};
+      var ROUTE = {{ vars.trykitt_route | toJson }};
+      var PRICE = parseFloat({{ vars.trykitt_usd_per_find | toJson }});
+      var BODY_OWN = {{ (outputs.find_email.body ?? null) | toJson }};
+      var CODE_OWN = {{ (outputs.find_email.code ?? null) | toJson }};
+      var BODY_TREG = {{ (outputs.find_email_treg.body ?? null) | toJson }};
+      var CODE_TREG = {{ (outputs.find_email_treg.code ?? null) | toJson }};
+
+      function parseBody(b) {
+        if (typeof b === 'string') {
+          try { return JSON.parse(b); } catch (e) { return null; }
+        }
+        return b;
+      }
+
+      // Find the object that holds the TryKitt fields (botGeneratedEmail / email): the body itself, or output / raw / data inside it.
+      function holder(o, d) {
+        if (d > 3 || o === null || typeof o !== 'object') return null;
+        if (o.botGeneratedEmail !== undefined || o.email !== undefined) return o;
+        var keys = ['output', 'raw', 'data'];
+        for (var i = 0; i < keys.length; i++) {
+          var h = holder(parseBody(o[keys[i]]), d + 1);
+          if (h) return h;
+        }
+        return null;
+      }
+
+      var out = {ran: false, failed: false, has_email: false, email: '', validity: '', cost_usd: 0};
+      var ran = String(APOLLO || '').trim() === '' && String(NAME || '').trim() !== '' && String(DOMAIN || '').trim() !== '';
+      if (!ran) return out;
+      out.ran = true;
+
+      var code = ROUTE === 'treg' ? CODE_TREG : CODE_OWN;
+      var raw = ROUTE === 'treg' ? BODY_TREG : BODY_OWN;
+      var body = parseBody(raw);
+      var h = (code !== null && code < 300) ? holder(body, 0) : null;
+      if (!h) {
+        out.failed = true;
+        return out;
+      }
+
+      // Bitscale reads botGeneratedEmail. A miss is botGeneratedEmail null and email "no-results-found".
+      var rx = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+      var email = '';
+      if (typeof h.botGeneratedEmail === 'string' && rx.test(h.botGeneratedEmail.trim())) email = h.botGeneratedEmail.trim().toLowerCase();
+      else if (typeof h.email === 'string' && rx.test(h.email.trim())) email = h.email.trim().toLowerCase();
+      if (typeof h.validity === 'string') out.validity = h.validity;
+      if (email !== '') {
+        out.has_email = true;
+        out.email = email;
+        // Real replies: credits.jobCredits is 0.005 and remainingCredits drops by 0.005, so it is dollars. Use it only if it looks like dollars.
+        var jc = h.credits && typeof h.credits.jobCredits === 'number' ? h.credits.jobCredits : null;
+        out.cost_usd = (jc !== null && jc >= 0 && jc < 1) ? jc : PRICE;
+      }
+      return out;
+      })
+
+  # Step 4. Verify the found email with Bouncer. Runs only when TryKitt returned an email.
+  - id: verify_found_email
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ outputs.read_found_email.outputs.has_email }}"
+    uri: https://api.usebouncer.com/v1.1/email/verify
+    method: GET
+    headers:
+      x-api-key: "{{ secret('BOUNCER_API_KEY') }}"
+    params:
+      email: "{{ outputs.read_found_email.outputs.email }}"
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT35S
+    timeout: PT45S
+    allowFailure: true
+
+  # Step 5. Apply rules 3 and 4. Always runs.
+  - id: pick_final_email
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - final_email
+      - source
+      - stop_reason
+      - apollo_status
+      - apollo_reason
+      - trykitt_email
+      - trykitt_status
+      - is_accept_all
+      - bouncer_calls
+      - trykitt_calls
+      - cost_usd
+    script: |
+      (function() {
+      var APOLLO = {{ inputs.apollo_email | toJson }};
+      var NAME = {{ render(vars.full_name) | toJson }};
+      var DOMAIN = {{ inputs.domain | toJson }};
+      var B_PRICE = parseFloat({{ vars.bouncer_usd_per_call | toJson }});
+      var A_BODY = {{ (outputs.verify_apollo_email.body ?? null) | toJson }};
+      var A_CODE = {{ (outputs.verify_apollo_email.code ?? null) | toJson }};
+      var F_BODY = {{ (outputs.verify_found_email.body ?? null) | toJson }};
+      var F_CODE = {{ (outputs.verify_found_email.code ?? null) | toJson }};
+      var T_RAN = {{ outputs.read_found_email.outputs.ran | toJson }};
+      var T_FAILED = {{ outputs.read_found_email.outputs.failed | toJson }};
+      var T_HAS = {{ outputs.read_found_email.outputs.has_email | toJson }};
+      var T_EMAIL = {{ outputs.read_found_email.outputs.email | toJson }};
+      var T_COST = {{ outputs.read_found_email.outputs.cost_usd | toJson }};
+      var STATUSES = ['deliverable', 'risky', 'undeliverable', 'unknown'];
+
+      function parseBody(b) {
+        if (typeof b === 'string') {
+          try { return JSON.parse(b); } catch (e) { return null; }
+        }
+        return b;
+      }
+
+      // A good Bouncer reply: HTTP 200 and a status from the documented list.
+      function bouncer(body, code) {
+        var o = parseBody(body);
+        if (o && typeof o === 'object' && o.status === undefined && o.data && typeof o.data === 'object') o = o.data;
+        var st = (o && typeof o.status === 'string') ? o.status.toLowerCase().trim() : '';
+        var ok = code === 200 && o && typeof o === 'object' && STATUSES.indexOf(st) >= 0;
+        if (!ok) return {ok: false, status: '', reason: '', acceptAll: false};
+        var aa = o.domain && typeof o.domain === 'object' && o.domain.acceptAll === 'yes';
+        return {ok: true, status: st, reason: (typeof o.reason === 'string' ? o.reason : ''), acceptAll: !!aa};
+      }
+
+      var apolloEmail = String(APOLLO || '').trim();
+      var hasApollo = apolloEmail !== '';
+      var A = hasApollo ? bouncer(A_BODY, A_CODE) : {ok: false, status: '', reason: '', acceptAll: false};
+      var F = T_HAS ? bouncer(F_BODY, F_CODE) : {ok: false, status: '', reason: '', acceptAll: false};
+
+      var res = {final_email: '', source: 'none', stop_reason: '', apollo_status: A.status, apollo_reason: A.reason,
+        trykitt_email: T_HAS ? T_EMAIL : '', trykitt_status: F.status, is_accept_all: false,
+        bouncer_calls: 0, trykitt_calls: 0, cost_usd: 0};
+
+      // Calls made. A Bouncer "unknown" verdict is not charged (Bouncer pricing page); a failed call is not counted as charged.
+      var bouncerCalls = (hasApollo ? 1 : 0) + (T_HAS ? 1 : 0);
+      var charged = ((A.ok && A.status !== 'unknown') ? 1 : 0) + ((F.ok && F.status !== 'unknown') ? 1 : 0);
+      res.bouncer_calls = bouncerCalls;
+      res.trykitt_calls = T_RAN ? 1 : 0;
+      var cost = charged * B_PRICE + (typeof T_COST === 'number' ? T_COST : 0);
+      res.cost_usd = Math.round(cost * 1000000) / 1000000;
+
+      if (hasApollo) {
+        // Rule 1 and rule 4: only the Apollo verdict counts, no fallback to TryKitt.
+        res.is_accept_all = A.acceptAll;
+        if (!A.ok) {
+          res.stop_reason = 'bouncer failed';
+        } else if (A.status === 'deliverable') {
+          res.final_email = apolloEmail;
+          res.source = 'apollo';
+        } else {
+          res.stop_reason = 'apollo email not deliverable';
+        }
+        return res;
+      }
+
+      // Apollo email empty: rule 2.
+      if (String(NAME || '').trim() === '' || String(DOMAIN || '').trim() === '') {
+        res.stop_reason = 'missing name or domain';
+      } else if (T_FAILED) {
+        res.stop_reason = 'trykitt failed';
+      } else if (!T_HAS) {
+        res.stop_reason = 'no email found';
+      } else {
+        res.is_accept_all = F.acceptAll;
+        if (!F.ok) {
+          res.stop_reason = 'bouncer failed';
+        } else if (F.status === 'deliverable') {
+          res.final_email = T_EMAIL;
+          res.source = 'trykitt';
+        } else {
+          res.stop_reason = 'found email not deliverable';
+        }
+      }
+      return res;
+      })
+
+outputs:
+  - id: final_email
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.final_email }}"
+  - id: source
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.source }}"
+  - id: stop_reason
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.stop_reason }}"
+  - id: apollo_status
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.apollo_status }}"
+  - id: apollo_reason
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.apollo_reason }}"
+  - id: trykitt_email
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.trykitt_email }}"
+  - id: trykitt_status
+    type: STRING
+    value: "{{ outputs.pick_final_email.outputs.trykitt_status }}"
+  - id: is_accept_all
+    type: BOOL
+    value: "{{ outputs.pick_final_email.outputs.is_accept_all }}"
+  - id: bouncer_calls
+    type: INT
+    value: "{{ outputs.pick_final_email.outputs.bouncer_calls }}"
+  - id: trykitt_calls
+    type: INT
+    value: "{{ outputs.pick_final_email.outputs.trykitt_calls }}"
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.pick_final_email.outputs.cost_usd }}"

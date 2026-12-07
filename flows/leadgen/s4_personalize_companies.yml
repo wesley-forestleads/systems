@@ -1,0 +1,343 @@
+id: s4_personalize_companies
+namespace: forestleads.leadgen
+
+description: |
+  Stage 4 of the lead-enrichment pipeline. Writes the cold-email personalization for each company that is ready to be emailed,
+  with forestleads.tools.personalize_company (4 DeepSeek calls on the saved website text), and saves the result on the
+  company's row in public.enrich_companies (variable results_table) as soon as that company finishes.
+  The work is done once per company. Every sendable person at the company shares the result.
+  Picks companies of the list with scrape_status OK, icp_status OK, icp_fit true, no personalization yet (pers_status empty),
+  and at least one person in public.enrich_people with email_status OK. Retry: retry_errors true also picks pers_status ERROR.
+  Order: scrape_started_at (the order stage 1 scraped them in). Only one batch runs at a time (flow concurrency 1).
+  dry_run true: picks and counts only. Calls nothing, writes nothing, and outputs would_process and estimated_cost_usd
+  (variable est_cost_per_company, a peak-hours estimate of DeepSeek cost).
+  Needs secret DEEPSEEK_API_KEY (read by personalize_company). Untested with a real key.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s4
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to enrich (same list_id as stage 1).
+
+  - id: batch_size
+    type: INT
+    defaults: 100
+    description: Maximum number of companies to personalize in this run.
+
+  - id: concurrency
+    type: INT
+    defaults: 4
+    description: How many companies are personalized at the same time.
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, companies whose saved pers_status is ERROR are picked again.
+
+  - id: dry_run
+    type: BOOL
+    defaults: false
+    description: When true, only pick and count (no model calls, no database writes). Outputs would_process and estimated_cost_usd.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  # Results table. Change it here only (put into the SQL text from this flow variable; it is not user input).
+  results_table: public.enrich_companies
+  people_table: public.enrich_people
+  # Estimated DeepSeek cost per company in USD, PEAK-hours price (off-peak is half). Measure a real batch and change it.
+  est_cost_per_company: 0.0102
+
+tasks:
+  # Step 1. Pick the next batch. Only ids, domain and name leave the database here; the site text (up to 30,000
+  # characters) is read inside each iteration so it never travels through the Loop values.
+  - id: pick_companies
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
+    sql: |
+      SELECT e.company_id,
+             lower(btrim(e.domain)) AS domain,
+             COALESCE(NULLIF(btrim(e.company), ''), e.domain) AS company
+      FROM {{ vars.results_table }} e
+      WHERE e.list_id = CAST(:list_id AS bigint)
+        AND e.scrape_status = 'OK'
+        AND e.icp_status = 'OK'
+        AND e.icp_fit = true
+        AND (e.pers_status IS NULL
+             OR (CAST(:retry_errors AS boolean) AND e.pers_status = 'ERROR'))
+        AND EXISTS (
+          SELECT 1 FROM {{ vars.people_table }} p
+          WHERE p.list_id = e.list_id AND p.company_id = e.company_id AND p.email_status = 'OK'
+        )
+      ORDER BY e.scrape_started_at, e.company_id
+      LIMIT CAST(:batch_size AS integer)
+
+  # Step 2. Personalize each picked company and save its row straight away. Skipped on a dry run or an empty pick.
+  - id: personalize_each_company
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ outputs.pick_companies.size > 0 and inputs.dry_run == false }}"
+    values: "{{ outputs.pick_companies.rows | toJson }}"
+    concurrencyLimit: "{{ inputs.concurrency }}"
+    transmitFailed: false
+    tasks:
+      - id: mark_start
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - started
+        script: |
+          (function() {
+          return {started: new Date().toISOString()};
+          })
+
+      # Read this company's saved website text.
+      - id: fetch_site
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          company_id: "{{ fromJson(item.value).company_id }}"
+        sql: |
+          SELECT COALESCE(site_text, '') AS site_text
+          FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND company_id = CAST(:company_id AS bigint)
+
+      - id: run_personalize
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.tools
+        flowId: personalize_company
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        timeout: PT6M
+        inputs:
+          company: "{{ fromJson(item.value).company }}"
+          domain: "{{ fromJson(item.value).domain }}"
+          site_text: "{{ outputs.fetch_site.row.site_text }}"
+
+      - id: build_row
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - company_id
+          - status
+          - personalization
+          - personalization_source
+          - case_study_line
+          - achievement_line
+          - variable_1
+          - research_json
+          - input_tokens
+          - output_tokens
+          - cost_usd
+          - error
+          - started
+          - finished
+        script: |
+          (function() {
+          var COMPANY_ID = {{ fromJson(item.value).company_id | toJson }};
+          var STATE = {{ (outputs.run_personalize.state ?? null) | toJson }};
+          var EXEC = {{ (outputs.run_personalize.executionId ?? null) | toJson }};
+          var OK = {{ (outputs.run_personalize.outputs.ok ?? null) | toJson }};
+          var PERS = {{ (outputs.run_personalize.outputs.personalization ?? null) | toJson }};
+          var SRC = {{ (outputs.run_personalize.outputs.personalization_source ?? null) | toJson }};
+          var CASE = {{ (outputs.run_personalize.outputs.case_study_line ?? null) | toJson }};
+          var ACH = {{ (outputs.run_personalize.outputs.achievement_line ?? null) | toJson }};
+          var VAR1 = {{ (outputs.run_personalize.outputs.variable_1 ?? null) | toJson }};
+          var RES = {{ (outputs.run_personalize.outputs.research_json ?? null) | toJson }};
+          var TIN = {{ (outputs.run_personalize.outputs.input_tokens ?? null) | toJson }};
+          var TOUT = {{ (outputs.run_personalize.outputs.output_tokens ?? null) | toJson }};
+          var COST = {{ (outputs.run_personalize.outputs.cost_usd ?? null) | toJson }};
+          var ERR = {{ (outputs.run_personalize.outputs.error ?? null) | toJson }};
+          var STARTED = {{ outputs.mark_start.outputs.started | toJson }};
+
+          function str(v) { return (v === null || v === undefined) ? '' : String(v); }
+          // PostgreSQL text cannot hold the NUL character, and jsonb cannot hold the escape \u0000 either.
+          function clean(v) { return str(v).replace(/\u0000/g, ''); }
+          function cleanJson(v) { return clean(v).split('\\u0000').join(''); }
+          function okValue(v) {
+            if (v === true || v === 'true') return true;
+            if (v === false || v === 'false') return false;
+            return null;
+          }
+          function intStr(v) { return (v === null || v === undefined || v === '' || isNaN(Number(v))) ? '' : String(Math.trunc(Number(v))); }
+
+          var okFlag = okValue(OK);
+          var stateBad = (STATE !== null) && ['SUCCESS', 'WARNING'].indexOf(String(STATE)) < 0;
+          var status, error;
+          if (stateBad || okFlag === null) {
+            status = 'ERROR';
+            error = 'personalize_company subflow ended ' + (STATE === null ? 'without a state' : STATE) +
+                    (okFlag === null ? ' and returned no outputs' : '') +
+                    (EXEC ? ' (execution ' + EXEC + ')' : '');
+          } else if (okFlag === true) {
+            status = 'OK';
+            error = clean(ERR);
+          } else {
+            status = 'ERROR';
+            error = clean(ERR) || 'every model call failed (no error text)';
+          }
+
+          // On ERROR the generic line is not saved as a personalization, so nothing downstream can mistake it for a real one.
+          var good = (status === 'OK');
+          return {
+            company_id: String(COMPANY_ID),
+            status: status,
+            personalization: good ? clean(PERS) : '',
+            personalization_source: good ? clean(SRC) : '',
+            case_study_line: good ? clean(CASE) : '',
+            achievement_line: good ? clean(ACH) : '',
+            variable_1: good ? clean(VAR1) : '',
+            research_json: good ? cleanJson(RES) : '',
+            input_tokens: intStr(TIN),
+            output_tokens: intStr(TOUT),
+            cost_usd: (COST === null || isNaN(Number(COST))) ? '' : Number(COST).toFixed(6),
+            error: error.slice(0, 2000),
+            started: String(STARTED),
+            finished: new Date().toISOString()
+          };
+          })
+
+      - id: save_row
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          batch_id: "{{ execution.id }}"
+          company_id: "{{ outputs.build_row.outputs.company_id }}"
+          status: "{{ outputs.build_row.outputs.status }}"
+          personalization: "{{ outputs.build_row.outputs.personalization }}"
+          personalization_source: "{{ outputs.build_row.outputs.personalization_source }}"
+          case_study_line: "{{ outputs.build_row.outputs.case_study_line }}"
+          achievement_line: "{{ outputs.build_row.outputs.achievement_line }}"
+          variable_1: "{{ outputs.build_row.outputs.variable_1 }}"
+          research_json: "{{ outputs.build_row.outputs.research_json }}"
+          input_tokens: "{{ outputs.build_row.outputs.input_tokens }}"
+          output_tokens: "{{ outputs.build_row.outputs.output_tokens }}"
+          cost_usd: "{{ outputs.build_row.outputs.cost_usd }}"
+          error: "{{ outputs.build_row.outputs.error }}"
+          started: "{{ outputs.build_row.outputs.started }}"
+          finished: "{{ outputs.build_row.outputs.finished }}"
+        sql: |
+          UPDATE {{ vars.results_table }} SET
+            pers_status = :status,
+            personalization = NULLIF(:personalization, ''),
+            personalization_source = NULLIF(:personalization_source, ''),
+            case_study_line = NULLIF(:case_study_line, ''),
+            achievement_line = NULLIF(:achievement_line, ''),
+            variable_1 = NULLIF(:variable_1, ''),
+            research_json = CAST(NULLIF(:research_json, '') AS jsonb),
+            pers_input_tokens = CAST(NULLIF(:input_tokens, '') AS integer),
+            pers_output_tokens = CAST(NULLIF(:output_tokens, '') AS integer),
+            pers_cost_usd = CAST(NULLIF(:cost_usd, '') AS numeric),
+            pers_error = NULLIF(:error, ''),
+            pers_batch_id = :batch_id,
+            pers_started_at = CAST(:started AS timestamptz),
+            pers_finished_at = CAST(:finished AS timestamptz),
+            updated_at = now()
+          WHERE list_id = CAST(:list_id AS bigint)
+            AND company_id = CAST(:company_id AS bigint)
+
+  # Step 3. Summarize from the saved rows (not from memory). Read-only, so it also runs on a dry run.
+  # remaining = companies that still have no personalization and are ready (same conditions as the pick, ERROR rows not counted).
+  # would_process and estimated_cost_usd are non-zero only on a dry run.
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_id: "{{ execution.id }}"
+      picked: "{{ outputs.pick_companies.size }}"
+      dry_run: "{{ inputs.dry_run }}"
+      est_cost: "{{ vars.est_cost_per_company }}"
+    sql: |
+      SELECT
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND pers_batch_id = :batch_id AND pers_status = 'OK') AS ok_count,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND pers_batch_id = :batch_id AND pers_status = 'ERROR') AS error_count,
+        (SELECT CAST(COALESCE(sum(pers_cost_usd), 0) AS double precision) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND pers_batch_id = :batch_id) AS cost_usd,
+        (SELECT CAST(COALESCE(sum(pers_input_tokens), 0) AS bigint) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND pers_batch_id = :batch_id) AS input_tokens,
+        (SELECT CAST(COALESCE(sum(pers_output_tokens), 0) AS bigint) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND pers_batch_id = :batch_id) AS output_tokens,
+        (SELECT count(*) FROM {{ vars.results_table }} e
+          WHERE e.list_id = CAST(:list_id AS bigint)
+            AND e.scrape_status = 'OK' AND e.icp_status = 'OK' AND e.icp_fit = true
+            AND e.pers_status IS NULL
+            AND EXISTS (SELECT 1 FROM {{ vars.people_table }} p
+                         WHERE p.list_id = e.list_id AND p.company_id = e.company_id AND p.email_status = 'OK')
+        ) AS remaining,
+        CASE WHEN CAST(:dry_run AS boolean) THEN CAST(:picked AS integer) ELSE 0 END AS would_process,
+        CASE WHEN CAST(:dry_run AS boolean)
+             THEN CAST(round(CAST(:picked AS numeric) * CAST(:est_cost AS numeric), 6) AS double precision)
+             ELSE CAST(0 AS double precision) END AS estimated_cost_usd
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      {{ inputs.dry_run ? 'DRY RUN, nothing was called or written. ' : '' }}Batch {{ execution.id }}: picked {{ outputs.pick_companies.size }},
+      OK {{ outputs.summarize.row.ok_count }}, ERROR {{ outputs.summarize.row.error_count }},
+      cost USD {{ outputs.summarize.row.cost_usd }},
+      tokens in {{ outputs.summarize.row.input_tokens }} / out {{ outputs.summarize.row.output_tokens }},
+      remaining (ready, no personalization yet) {{ outputs.summarize.row.remaining }},
+      would process {{ outputs.summarize.row.would_process }},
+      estimated cost USD {{ outputs.summarize.row.estimated_cost_usd }} (peak-hours estimate, {{ vars.est_cost_per_company }} per company).
+
+outputs:
+  - id: picked
+    type: INT
+    value: "{{ outputs.pick_companies.size }}"
+
+  - id: ok_count
+    type: INT
+    value: "{{ outputs.summarize.row.ok_count }}"
+
+  - id: error_count
+    type: INT
+    value: "{{ outputs.summarize.row.error_count }}"
+
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.summarize.row.cost_usd }}"
+
+  - id: input_tokens
+    type: INT
+    value: "{{ outputs.summarize.row.input_tokens }}"
+
+  - id: output_tokens
+    type: INT
+    value: "{{ outputs.summarize.row.output_tokens }}"
+
+  - id: remaining
+    type: INT
+    value: "{{ outputs.summarize.row.remaining }}"
+
+  - id: would_process
+    type: INT
+    value: "{{ outputs.summarize.row.would_process }}"
+
+  - id: estimated_cost_usd
+    type: FLOAT
+    value: "{{ outputs.summarize.row.estimated_cost_usd }}"

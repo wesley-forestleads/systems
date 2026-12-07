@@ -1,0 +1,465 @@
+id: s3_email_people
+namespace: forestleads.leadgen
+
+description: |
+  Stage 3 of the lead-enrichment pipeline. Takes the next batch of people (one row per contact) who work at a company
+  that passed the ICP fit check in stage 2 (enrich_companies.icp_status = 'OK' and icp_fit = true), finds and verifies a
+  work email for each one with forestleads.tools.find_verify_email, and saves one row per person (keyed by list_id + contact_id)
+  in the results table (variable results_table) as soon as that person finishes.
+  Only one batch runs at a time (flow concurrency 1, extra runs wait in the queue).
+  Re-running is safe: people that already have a row are skipped, unless retry_errors is true,
+  which also picks rows whose email_status is ERROR (provider failures, never treated as "no email").
+  email_status: OK = a verified deliverable email was found; STOPPED = no usable email, for a known reason;
+  ERROR = the subflow failed or a provider failed (bouncer failed, trykitt failed), retried later.
+  dry_run = true: picks and counts only. It calls nothing, writes nothing, and reports how many people it would process,
+  how many have an Apollo email, and an estimated cost (the find rate in variables is a guess).
+  Reads public.contact_emails but never writes to it. Does not touch final_status, final_reason, finalized_at.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s3
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to enrich (list_members.list_id).
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Only people in this bucket of the list.
+
+  - id: batch_size
+    type: INT
+    defaults: 200
+    description: Maximum number of people to process in this run.
+
+  - id: concurrency
+    type: INT
+    defaults: 4
+    description: How many people are processed at the same time.
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, people whose saved email_status is ERROR are picked again (STOPPED and OK rows stay as they are).
+
+  - id: dry_run
+    type: BOOL
+    defaults: false
+    description: When true, pick and count only. Calls no email provider and writes nothing; outputs would_process, with_apollo_email, without_apollo_email and estimated_cost_usd.
+
+variables:
+  # Reached over the Docker network homelab_leadsdb-internal once the kestra container is attached to it (see README).
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  # Results table. Change it here only (the name is put into the SQL text from this flow variable; it is not user input).
+  results_table: public.enrich_people
+  # Company results table (stage 1 and 2). Read only here.
+  companies_table: public.enrich_companies
+  # Prices for the dry-run estimate (same as in forestleads.tools.find_verify_email).
+  bouncer_usd_per_call: "0.008"
+  trykitt_usd_per_find: "0.005"
+  # GUESS: share of people without an Apollo email for whom TryKitt finds an email (each find is then also verified by Bouncer).
+  # Not measured. Change it here once a real batch shows the true rate.
+  assumed_find_rate: "0.6"
+
+tasks:
+  # Step 1. Pick the next batch: people of the work set (list + bucket, not on the Global Exclude List) whose company passed
+  # the ICP check, with no result row yet (plus ERROR rows when retry_errors is true), in contact_id order.
+  # The Apollo email is the person's primary work email in contact_emails (lowest id if there are several; the table has
+  # at most one primary work email per person in list 75 today, the tie-break is a safeguard). Blank emails count as none.
+  - id: pick_people
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      SELECT
+        ct.id AS contact_id,
+        ct.company_id AS company_id,
+        COALESCE(ct.first_name, '') AS first_name,
+        COALESCE(ct.last_name, '') AS last_name,
+        COALESCE(ct.full_name, '') AS full_name,
+        COALESCE(ct.linkedin_url, '') AS linkedin_url,
+        lower(btrim(ec.domain)) AS domain,
+        COALESCE(ae.email, '') AS apollo_email
+      FROM public.list_members lm
+      JOIN public.contacts ct ON ct.id = lm.contact_id
+      JOIN {{ vars.companies_table }} ec
+        ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+      LEFT JOIN LATERAL (
+        SELECT btrim(ce.email) AS email
+        FROM public.contact_emails ce
+        WHERE ce.contact_id = ct.id
+          AND ce.is_primary = true
+          AND ce.kind = 'work'
+          AND ce.email IS NOT NULL
+          AND btrim(ce.email) <> ''
+        ORDER BY ce.id
+        LIMIT 1
+      ) ae ON true
+      LEFT JOIN {{ vars.results_table }} ep
+        ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
+      WHERE lm.list_id = CAST(:list_id AS bigint)
+        AND lm.bucket = :bucket
+        AND ec.icp_status = 'OK'
+        AND ec.icp_fit = true
+        AND NOT EXISTS (
+          SELECT 1 FROM public.list_members x
+          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
+        )
+        AND (
+          ep.contact_id IS NULL
+          OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
+        )
+      ORDER BY ct.id
+      LIMIT CAST(:batch_size AS integer)
+
+  # Step 1b. Dry run only: count what a real run would do and estimate the cost. Calls nothing, writes nothing.
+  - id: dry_report
+    type: io.kestra.plugin.graalvm.js.Eval
+    runIf: "{{ inputs.dry_run }}"
+    outputs:
+      - would_process
+      - with_apollo_email
+      - without_apollo_email
+      - estimated_cost_usd
+    script: |
+      (function() {
+      var ROWS = {{ outputs.pick_people.rows | toJson }};
+      var B = parseFloat({{ vars.bouncer_usd_per_call | toJson }});
+      var T = parseFloat({{ vars.trykitt_usd_per_find | toJson }});
+      var RATE = parseFloat({{ vars.assumed_find_rate | toJson }});
+      var rows = Array.isArray(ROWS) ? ROWS : [];
+      var withApollo = 0;
+      for (var i = 0; i < rows.length; i++) {
+        var e = rows[i].apollo_email;
+        if (e !== null && e !== undefined && String(e).trim() !== '') withApollo++;
+      }
+      var without = rows.length - withApollo;
+      // With an Apollo email: 1 Bouncer call. Without: 1 TryKitt call (paid only when it finds an email, assumed RATE of the time),
+      // and each found email gets 1 Bouncer call.
+      var cost = withApollo * B + without * RATE * (T + B);
+      return {
+        would_process: rows.length,
+        with_apollo_email: withApollo,
+        without_apollo_email: without,
+        estimated_cost_usd: Math.round(cost * 10000) / 10000
+      };
+      })
+
+  # Step 2. Find and verify one email per picked person and save the row straight away. Skipped in a dry run.
+  # Each iteration: note the start time, run find_verify_email as a subflow (a failed subflow does not stop anything),
+  # turn its outputs into one clean row, then upsert that row. Iterations run in parallel up to `concurrency`.
+  - id: email_each_person
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ not inputs.dry_run and outputs.pick_people.size > 0 }}"
+    values: "{{ outputs.pick_people.rows | toJson }}"
+    concurrencyLimit: "{{ inputs.concurrency }}"
+    transmitFailed: false
+    tasks:
+      - id: mark_start
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - started
+        script: |
+          (function() {
+          return {started: new Date().toISOString()};
+          })
+
+      - id: run_email
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.tools
+        flowId: find_verify_email
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        timeout: PT10M
+        inputs:
+          first_name: "{{ fromJson(item.value).first_name ?? '' }}"
+          last_name: "{{ fromJson(item.value).last_name ?? '' }}"
+          full_name: "{{ fromJson(item.value).full_name ?? '' }}"
+          domain: "{{ fromJson(item.value).domain ?? '' }}"
+          linkedin_url: "{{ fromJson(item.value).linkedin_url ?? '' }}"
+          apollo_email: "{{ fromJson(item.value).apollo_email ?? '' }}"
+
+      - id: build_row
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - contact_id
+          - company_id
+          - status
+          - error
+          - final_email
+          - source
+          - stop_reason
+          - apollo_email
+          - apollo_status
+          - apollo_reason
+          - trykitt_email
+          - trykitt_status
+          - is_accept_all
+          - bouncer_calls
+          - trykitt_calls
+          - cost_usd
+          - started
+          - finished
+        script: |
+          (function() {
+          var CONTACT_ID = {{ fromJson(item.value).contact_id | toJson }};
+          var COMPANY_ID = {{ fromJson(item.value).company_id | toJson }};
+          var APOLLO = {{ (fromJson(item.value).apollo_email ?? null) | toJson }};
+          var STATE = {{ (outputs.run_email.state ?? null) | toJson }};
+          var EXEC = {{ (outputs.run_email.executionId ?? null) | toJson }};
+          var FINAL = {{ (outputs.run_email.outputs.final_email ?? null) | toJson }};
+          var SOURCE = {{ (outputs.run_email.outputs.source ?? null) | toJson }};
+          var STOP = {{ (outputs.run_email.outputs.stop_reason ?? null) | toJson }};
+          var A_STATUS = {{ (outputs.run_email.outputs.apollo_status ?? null) | toJson }};
+          var A_REASON = {{ (outputs.run_email.outputs.apollo_reason ?? null) | toJson }};
+          var T_EMAIL = {{ (outputs.run_email.outputs.trykitt_email ?? null) | toJson }};
+          var T_STATUS = {{ (outputs.run_email.outputs.trykitt_status ?? null) | toJson }};
+          var ACCEPT = {{ (outputs.run_email.outputs.is_accept_all ?? null) | toJson }};
+          var B_CALLS = {{ (outputs.run_email.outputs.bouncer_calls ?? null) | toJson }};
+          var T_CALLS = {{ (outputs.run_email.outputs.trykitt_calls ?? null) | toJson }};
+          var COST = {{ (outputs.run_email.outputs.cost_usd ?? null) | toJson }};
+          var STARTED = {{ outputs.mark_start.outputs.started | toJson }};
+
+          var STOP_OK = ['apollo email not deliverable', 'no email found', 'found email not deliverable', 'missing name or domain'];
+
+          function str(v) { return (v === null || v === undefined) ? '' : String(v); }
+          // PostgreSQL text cannot hold the NUL character.
+          function clean(v) { return str(v).replace(/\u0000/g, ''); }
+          function num(v) { return (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v); }
+
+          var final = clean(FINAL).trim();
+          var stop = clean(STOP).trim();
+          var stateBad = (STATE !== null) && ['SUCCESS', 'WARNING'].indexOf(String(STATE)) < 0;
+          // No outputs at all means the subflow did not run to its end.
+          var noOutputs = (FINAL === null && STOP === null);
+
+          var status, error = '';
+          if (stateBad || noOutputs) {
+            status = 'ERROR';
+            error = 'find_verify_email subflow ended ' + (STATE === null ? 'without a state' : STATE) +
+                    (noOutputs ? ' and returned no outputs' : '') +
+                    (EXEC ? ' (execution ' + EXEC + ')' : '');
+          } else if (final !== '') {
+            status = 'OK';
+          } else if (STOP_OK.indexOf(stop) >= 0) {
+            status = 'STOPPED';
+          } else if (stop === 'bouncer failed' || stop === 'trykitt failed') {
+            status = 'ERROR';
+            error = stop + (EXEC ? ' (execution ' + EXEC + ')' : '');
+          } else {
+            status = 'ERROR';
+            error = 'no email and unexpected stop_reason "' + stop + '"' + (EXEC ? ' (execution ' + EXEC + ')' : '');
+          }
+
+          var costNum = num(COST);
+          var bNum = num(B_CALLS);
+          var tNum = num(T_CALLS);
+          var accept = (ACCEPT === true || ACCEPT === 'true') ? 'true' : ((ACCEPT === false || ACCEPT === 'false') ? 'false' : '');
+          // Apollo email as picked (what was sent in), kept even when the subflow failed.
+          var apolloIn = clean(APOLLO).trim();
+
+          return {
+            contact_id: String(CONTACT_ID),
+            company_id: str(COMPANY_ID),
+            status: status,
+            error: error.slice(0, 2000),
+            final_email: final,
+            source: clean(SOURCE) === 'none' ? '' : clean(SOURCE),
+            stop_reason: stop,
+            apollo_email: apolloIn,
+            apollo_status: clean(A_STATUS),
+            apollo_reason: clean(A_REASON).slice(0, 500),
+            trykitt_email: clean(T_EMAIL),
+            trykitt_status: clean(T_STATUS),
+            is_accept_all: accept,
+            bouncer_calls: bNum === null ? '' : String(Math.trunc(bNum)),
+            trykitt_calls: tNum === null ? '' : String(Math.trunc(tNum)),
+            cost_usd: costNum === null ? '' : costNum.toFixed(6),
+            started: String(STARTED),
+            finished: new Date().toISOString()
+          };
+          })
+
+      - id: save_row
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          batch_id: "{{ execution.id }}"
+          contact_id: "{{ outputs.build_row.outputs.contact_id }}"
+          company_id: "{{ outputs.build_row.outputs.company_id }}"
+          status: "{{ outputs.build_row.outputs.status }}"
+          error: "{{ outputs.build_row.outputs.error }}"
+          final_email: "{{ outputs.build_row.outputs.final_email }}"
+          source: "{{ outputs.build_row.outputs.source }}"
+          stop_reason: "{{ outputs.build_row.outputs.stop_reason }}"
+          apollo_email: "{{ outputs.build_row.outputs.apollo_email }}"
+          apollo_status: "{{ outputs.build_row.outputs.apollo_status }}"
+          apollo_reason: "{{ outputs.build_row.outputs.apollo_reason }}"
+          trykitt_email: "{{ outputs.build_row.outputs.trykitt_email }}"
+          trykitt_status: "{{ outputs.build_row.outputs.trykitt_status }}"
+          is_accept_all: "{{ outputs.build_row.outputs.is_accept_all }}"
+          bouncer_calls: "{{ outputs.build_row.outputs.bouncer_calls }}"
+          trykitt_calls: "{{ outputs.build_row.outputs.trykitt_calls }}"
+          cost_usd: "{{ outputs.build_row.outputs.cost_usd }}"
+          started: "{{ outputs.build_row.outputs.started }}"
+          finished: "{{ outputs.build_row.outputs.finished }}"
+        sql: |
+          INSERT INTO {{ vars.results_table }} (
+            list_id, contact_id, company_id, email_status, final_email, email_source, stop_reason,
+            apollo_email, apollo_status, apollo_reason, trykitt_email, trykitt_status, is_accept_all,
+            bouncer_calls, trykitt_calls, email_cost_usd, email_error,
+            email_batch_id, email_started_at, email_finished_at, updated_at
+          ) VALUES (
+            CAST(:list_id AS bigint),
+            CAST(:contact_id AS bigint),
+            CAST(NULLIF(:company_id, '') AS bigint),
+            :status,
+            NULLIF(:final_email, ''),
+            NULLIF(:source, ''),
+            NULLIF(:stop_reason, ''),
+            NULLIF(:apollo_email, ''),
+            NULLIF(:apollo_status, ''),
+            NULLIF(:apollo_reason, ''),
+            NULLIF(:trykitt_email, ''),
+            NULLIF(:trykitt_status, ''),
+            CAST(NULLIF(:is_accept_all, '') AS boolean),
+            CAST(NULLIF(:bouncer_calls, '') AS integer),
+            CAST(NULLIF(:trykitt_calls, '') AS integer),
+            CAST(NULLIF(:cost_usd, '') AS numeric),
+            NULLIF(:error, ''),
+            :batch_id,
+            CAST(:started AS timestamptz),
+            CAST(:finished AS timestamptz),
+            now()
+          )
+          ON CONFLICT (list_id, contact_id) DO UPDATE SET
+            company_id = EXCLUDED.company_id,
+            email_status = EXCLUDED.email_status,
+            final_email = EXCLUDED.final_email,
+            email_source = EXCLUDED.email_source,
+            stop_reason = EXCLUDED.stop_reason,
+            apollo_email = EXCLUDED.apollo_email,
+            apollo_status = EXCLUDED.apollo_status,
+            apollo_reason = EXCLUDED.apollo_reason,
+            trykitt_email = EXCLUDED.trykitt_email,
+            trykitt_status = EXCLUDED.trykitt_status,
+            is_accept_all = EXCLUDED.is_accept_all,
+            bouncer_calls = EXCLUDED.bouncer_calls,
+            trykitt_calls = EXCLUDED.trykitt_calls,
+            email_cost_usd = EXCLUDED.email_cost_usd,
+            email_error = EXCLUDED.email_error,
+            email_batch_id = EXCLUDED.email_batch_id,
+            email_started_at = EXCLUDED.email_started_at,
+            email_finished_at = EXCLUDED.email_finished_at,
+            updated_at = now()
+
+  # Step 3. Summarize this batch from the saved rows (not from memory): counts by status, cost, and how many people in the
+  # work set still have no row at all. In a dry run no rows carry this batch id, so the batch counts are 0.
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      batch_id: "{{ execution.id }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      SELECT
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND email_batch_id = :batch_id AND email_status = 'OK') AS ok_count,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND email_batch_id = :batch_id AND email_status = 'STOPPED') AS stopped_count,
+        (SELECT count(*) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND email_batch_id = :batch_id AND email_status = 'ERROR') AS error_count,
+        (SELECT CAST(COALESCE(sum(email_cost_usd), 0) AS double precision) FROM {{ vars.results_table }}
+          WHERE list_id = CAST(:list_id AS bigint) AND email_batch_id = :batch_id) AS cost_usd,
+        (SELECT count(*)
+          FROM public.list_members lm
+          JOIN public.contacts ct ON ct.id = lm.contact_id
+          JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+          WHERE lm.list_id = CAST(:list_id AS bigint)
+            AND lm.bucket = :bucket
+            AND ec.icp_status = 'OK'
+            AND ec.icp_fit = true
+            AND NOT EXISTS (SELECT 1 FROM public.list_members x
+                             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+            AND NOT EXISTS (SELECT 1 FROM {{ vars.results_table }} e
+                             WHERE e.list_id = lm.list_id AND e.contact_id = ct.id)
+        ) AS remaining
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Batch {{ execution.id }} (dry_run {{ inputs.dry_run }}): picked {{ outputs.pick_people.size }},
+      OK {{ outputs.summarize.row.ok_count }}, STOPPED {{ outputs.summarize.row.stopped_count }},
+      ERROR {{ outputs.summarize.row.error_count }},
+      cost USD {{ outputs.summarize.row.cost_usd }},
+      remaining (no row yet) {{ outputs.summarize.row.remaining }}.
+      Dry run: would process {{ outputs.dry_report.outputs.would_process ?? 0 }},
+      with Apollo email {{ outputs.dry_report.outputs.with_apollo_email ?? 0 }},
+      without {{ outputs.dry_report.outputs.without_apollo_email ?? 0 }},
+      estimated cost USD {{ outputs.dry_report.outputs.estimated_cost_usd ?? 0 }} (find rate {{ vars.assumed_find_rate }} is a guess).
+
+outputs:
+  - id: picked
+    type: INT
+    value: "{{ outputs.pick_people.size }}"
+
+  - id: ok_count
+    type: INT
+    value: "{{ outputs.summarize.row.ok_count }}"
+
+  - id: stopped_count
+    type: INT
+    value: "{{ outputs.summarize.row.stopped_count }}"
+
+  - id: error_count
+    type: INT
+    value: "{{ outputs.summarize.row.error_count }}"
+
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.summarize.row.cost_usd }}"
+
+  - id: remaining
+    type: INT
+    value: "{{ outputs.summarize.row.remaining }}"
+
+  - id: would_process
+    type: INT
+    value: "{{ outputs.dry_report.outputs.would_process ?? 0 }}"
+
+  - id: with_apollo_email
+    type: INT
+    value: "{{ outputs.dry_report.outputs.with_apollo_email ?? 0 }}"
+
+  - id: without_apollo_email
+    type: INT
+    value: "{{ outputs.dry_report.outputs.without_apollo_email ?? 0 }}"
+
+  - id: estimated_cost_usd
+    type: FLOAT
+    value: "{{ outputs.dry_report.outputs.estimated_cost_usd ?? 0 }}"

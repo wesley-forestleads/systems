@@ -1,0 +1,262 @@
+id: pipeline
+namespace: forestleads.leadgen
+
+description: |
+  Runs the lead-enrichment stages in order for one list: s1 scrape -> s2 icp -> s3 email -> s4 personalize -> s5 finalize.
+  Each stage is a Subflow (wait true, a failed stage does not stop the next one). Each stage runs its batches one after
+  another; a batch that finds nothing left finishes in seconds and costs nothing, so a too-high batch count is harmless.
+  Batches: one input per stage (s1_batches .. s4_batches), each with its own batch_size and concurrency. s5 runs once.
+  Skipping: run_s1 .. run_s5 (default true). Set the first ones to false to start at any stage.
+  Spending gates: before s3 (Bouncer + TryKitt) and before s4 (DeepSeek) the flow runs that stage with dry_run true
+  (counts and estimates cost, spends nothing), logs the result, then PAUSES. To go on: open the paused execution in the
+  Kestra UI (Executions, pick this one, it shows PAUSED), read the DRY RUN line in the Logs, click Resume, leave proceed true.
+  Set proceed to false before Resume to skip that stage. Killing the execution stops everything.
+  Only one pipeline execution at a time (a second start fails at once).
+
+concurrency:
+  behavior: FAIL
+  limit: 1
+
+labels:
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Used by s1, s3 and s5.
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: Passed to s1 to s4. When true, rows saved as ERROR are picked again.
+  - id: run_s1
+    type: BOOL
+    defaults: true
+  - id: run_s2
+    type: BOOL
+    defaults: true
+  - id: run_s3
+    type: BOOL
+    defaults: true
+  - id: run_s4
+    type: BOOL
+    defaults: true
+  - id: run_s5
+    type: BOOL
+    defaults: true
+  - id: s1_batches
+    type: INT
+    defaults: 22
+    description: Number of s1 batches (22 x 500 covers about 10,900 companies). 0 skips the stage.
+  - id: s1_batch_size
+    type: INT
+    defaults: 500
+  - id: s1_concurrency
+    type: INT
+    defaults: 16
+  - id: s2_batches
+    type: INT
+    defaults: 22
+  - id: s2_batch_size
+    type: INT
+    defaults: 500
+  - id: s2_concurrency
+    type: INT
+    defaults: 4
+  - id: s3_batches
+    type: INT
+    defaults: 68
+    description: 68 x 200 covers about 13,600 people.
+  - id: s3_batch_size
+    type: INT
+    defaults: 200
+  - id: s3_concurrency
+    type: INT
+    defaults: 4
+  - id: s4_batches
+    type: INT
+    defaults: 109
+    description: 109 x 100 covers about 10,900 companies.
+  - id: s4_batch_size
+    type: INT
+    defaults: 100
+  - id: s4_concurrency
+    type: INT
+    defaults: 4
+  - id: dry_run_batch_size
+    type: INT
+    defaults: 20000
+    description: batch_size used for the s3 and s4 dry runs, large so that the dry run counts everything that is left.
+
+tasks:
+  - id: log_start
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Pipeline for list {{ inputs.list_id }}: s1 {{ inputs.run_s1 }}, s2 {{ inputs.run_s2 }}, s3 {{ inputs.run_s3 }},
+      s4 {{ inputs.run_s4 }}, s5 {{ inputs.run_s5 }}.
+
+  - id: s1_batches
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ inputs.run_s1 and inputs.s1_batches > 0 }}"
+    values: "{{ range(1, inputs.s1_batches) | toJson }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: run_s1_batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s1_scrape_companies
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ inputs.list_id }}"
+          bucket: "{{ inputs.bucket }}"
+          batch_size: "{{ inputs.s1_batch_size }}"
+          concurrency: "{{ inputs.s1_concurrency }}"
+          retry_errors: "{{ inputs.retry_errors }}"
+
+  - id: s2_batches
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ inputs.run_s2 and inputs.s2_batches > 0 }}"
+    values: "{{ range(1, inputs.s2_batches) | toJson }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: run_s2_batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s2_icp_companies
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ inputs.list_id }}"
+          batch_size: "{{ inputs.s2_batch_size }}"
+          concurrency: "{{ inputs.s2_concurrency }}"
+          retry_errors: "{{ inputs.retry_errors }}"
+
+  - id: dry_s3
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: forestleads.leadgen
+    flowId: s3_email_people
+    runIf: "{{ inputs.run_s3 and inputs.s3_batches > 0 }}"
+    wait: true
+    transmitFailed: false
+    allowFailure: true
+    inputs:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      batch_size: "{{ inputs.dry_run_batch_size }}"
+      concurrency: 1
+      retry_errors: "{{ inputs.retry_errors }}"
+      dry_run: true
+
+  - id: log_dry_s3
+    type: io.kestra.plugin.core.log.Log
+    runIf: "{{ inputs.run_s3 and inputs.s3_batches > 0 }}"
+    message: >-
+      DRY RUN S3 (nothing was spent): subflow state {{ outputs.dry_s3.state ?? 'unknown' }};
+      people/companies that would be processed {{ outputs.dry_s3.outputs.would_process ?? outputs.dry_s3.outputs.picked ?? 'unknown' }};
+      estimated cost USD {{ outputs.dry_s3.outputs.estimated_cost_usd ?? outputs.dry_s3.outputs.cost_usd ?? 'unknown' }}.
+      Resume this execution in the Kestra UI to start S3, or set proceed to false to skip it.
+
+  - id: pause_s3
+    type: io.kestra.plugin.core.flow.Pause
+    runIf: "{{ inputs.run_s3 and inputs.s3_batches > 0 }}"
+    onResume:
+      - id: proceed
+        type: BOOL
+        defaults: true
+        description: Leave true to run S3 (it spends money). Set false and resume to skip S3 and go on.
+
+  - id: s3_batches
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ inputs.run_s3 and inputs.s3_batches > 0 and (outputs.pause_s3.onResume.proceed ?? true) }}"
+    values: "{{ range(1, inputs.s3_batches) | toJson }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: run_s3_batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s3_email_people
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ inputs.list_id }}"
+          bucket: "{{ inputs.bucket }}"
+          batch_size: "{{ inputs.s3_batch_size }}"
+          concurrency: "{{ inputs.s3_concurrency }}"
+          retry_errors: "{{ inputs.retry_errors }}"
+
+  - id: dry_s4
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: forestleads.leadgen
+    flowId: s4_personalize_companies
+    runIf: "{{ inputs.run_s4 and inputs.s4_batches > 0 }}"
+    wait: true
+    transmitFailed: false
+    allowFailure: true
+    inputs:
+      list_id: "{{ inputs.list_id }}"
+      batch_size: "{{ inputs.dry_run_batch_size }}"
+      concurrency: 1
+      retry_errors: "{{ inputs.retry_errors }}"
+      dry_run: true
+
+  - id: log_dry_s4
+    type: io.kestra.plugin.core.log.Log
+    runIf: "{{ inputs.run_s4 and inputs.s4_batches > 0 }}"
+    message: >-
+      DRY RUN S4 (nothing was spent): subflow state {{ outputs.dry_s4.state ?? 'unknown' }};
+      people/companies that would be processed {{ outputs.dry_s4.outputs.would_process ?? outputs.dry_s4.outputs.picked ?? 'unknown' }};
+      estimated cost USD {{ outputs.dry_s4.outputs.estimated_cost_usd ?? outputs.dry_s4.outputs.cost_usd ?? 'unknown' }}.
+      Resume this execution in the Kestra UI to start S4, or set proceed to false to skip it.
+
+  - id: pause_s4
+    type: io.kestra.plugin.core.flow.Pause
+    runIf: "{{ inputs.run_s4 and inputs.s4_batches > 0 }}"
+    onResume:
+      - id: proceed
+        type: BOOL
+        defaults: true
+        description: Leave true to run S4 (it spends money). Set false and resume to skip S4 and go on.
+
+  - id: s4_batches
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ inputs.run_s4 and inputs.s4_batches > 0 and (outputs.pause_s4.onResume.proceed ?? true) }}"
+    values: "{{ range(1, inputs.s4_batches) | toJson }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: run_s4_batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s4_personalize_companies
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ inputs.list_id }}"
+          batch_size: "{{ inputs.s4_batch_size }}"
+          concurrency: "{{ inputs.s4_concurrency }}"
+          retry_errors: "{{ inputs.retry_errors }}"
+
+  - id: s5_finalize
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: forestleads.leadgen
+    flowId: s5_finalize_people
+    runIf: "{{ inputs.run_s5 }}"
+    wait: true
+    transmitFailed: false
+    allowFailure: true
+    inputs:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+
+  - id: log_end
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Pipeline done. s5: state {{ outputs.s5_finalize.state ?? 'skipped' }}, READY {{ outputs.s5_finalize.outputs.ready ?? 'n/a' }},
+      STOPPED {{ outputs.s5_finalize.outputs.stopped ?? 'n/a' }}, pending {{ outputs.s5_finalize.outputs.pending ?? 'n/a' }}.

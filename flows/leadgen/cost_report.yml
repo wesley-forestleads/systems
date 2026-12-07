@@ -1,0 +1,165 @@
+id: cost_report
+namespace: forestleads.leadgen
+
+description: |
+  Read-only cost and speed report for one list. For each stage (scrape, icp, email, personalize): rows done,
+  OK / stopped / error counts, total cost, average cost per row, first start and last finish time, and rows per hour
+  measured two ways:
+    work-time = rows divided by the SUM of the per-row durations (rows per worker-hour; with 16 rows running at once this is
+                about 16 times lower than the real speed). Scrape uses scrape_seconds, the other stages use finished_at minus
+                started_at of each row (only rows that have both times count).
+    wall-clock = rows divided by the time from the first start to the last finish. If the stage ran on several days, the idle
+                time in between is counted, so this number is low.
+  Also a total line and the READY / STOPPED / pending people counts. Output: one JSON value (report) and a readable text (log).
+  Reads only. Writes nothing.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  pipeline: leadgen
+  kind: report
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to report on.
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Bucket used to count the people (READY / STOPPED / pending).
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+
+tasks:
+  - id: collect
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      WITH stages AS (
+        SELECT 'scrape' AS stage, 1 AS ord,
+          count(*) AS done,
+          count(*) FILTER (WHERE scrape_status = 'OK') AS ok,
+          count(*) FILTER (WHERE scrape_status = 'STOPPED') AS stopped,
+          count(*) FILTER (WHERE scrape_status = 'ERROR') AS error,
+          COALESCE(sum(scrape_cost_usd), 0) AS cost,
+          min(scrape_started_at) AS first_start, max(scrape_finished_at) AS last_finish,
+          sum(scrape_seconds) AS work_seconds
+        FROM public.enrich_companies WHERE list_id = CAST(:list_id AS bigint) AND scrape_status IS NOT NULL
+        UNION ALL
+        SELECT 'icp', 2,
+          count(*), count(*) FILTER (WHERE icp_status = 'OK'), 0, count(*) FILTER (WHERE icp_status = 'ERROR'),
+          COALESCE(sum(icp_cost_usd), 0), min(icp_started_at), max(icp_finished_at),
+          sum(extract(epoch FROM (icp_finished_at - icp_started_at))) FILTER (WHERE icp_started_at IS NOT NULL AND icp_finished_at IS NOT NULL)
+        FROM public.enrich_companies WHERE list_id = CAST(:list_id AS bigint) AND icp_status IS NOT NULL
+        UNION ALL
+        SELECT 'email', 3,
+          count(*), count(*) FILTER (WHERE email_status = 'OK'), count(*) FILTER (WHERE email_status = 'STOPPED'),
+          count(*) FILTER (WHERE email_status = 'ERROR'),
+          COALESCE(sum(email_cost_usd), 0), min(email_started_at), max(email_finished_at),
+          sum(extract(epoch FROM (email_finished_at - email_started_at))) FILTER (WHERE email_started_at IS NOT NULL AND email_finished_at IS NOT NULL)
+        FROM public.enrich_people WHERE list_id = CAST(:list_id AS bigint) AND email_status IS NOT NULL
+        UNION ALL
+        SELECT 'personalize', 4,
+          count(*), count(*) FILTER (WHERE pers_status = 'OK'), 0, count(*) FILTER (WHERE pers_status = 'ERROR'),
+          COALESCE(sum(pers_cost_usd), 0), min(pers_started_at), max(pers_finished_at),
+          sum(extract(epoch FROM (pers_finished_at - pers_started_at))) FILTER (WHERE pers_started_at IS NOT NULL AND pers_finished_at IS NOT NULL)
+        FROM public.enrich_companies WHERE list_id = CAST(:list_id AS bigint) AND pers_status IS NOT NULL
+      ),
+      base AS (
+        SELECT DISTINCT ON (lm.contact_id) lm.contact_id
+        FROM public.list_members lm
+        WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = :bucket
+          AND NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+        ORDER BY lm.contact_id
+      ),
+      ppl AS (
+        SELECT b.contact_id, p.final_status
+        FROM base b
+        LEFT JOIN public.enrich_people p ON p.list_id = CAST(:list_id AS bigint) AND p.contact_id = b.contact_id
+      )
+      SELECT CAST(json_build_object(
+        'list_id', CAST(:list_id AS bigint),
+        'bucket', :bucket,
+        'generated_at', now(),
+        'stages', COALESCE((SELECT json_agg(json_build_object(
+            'stage', stage,
+            'rows_done', done,
+            'ok', ok,
+            'stopped', stopped,
+            'error', error,
+            'cost_usd', round(cost, 4),
+            'avg_cost_usd_per_row', CASE WHEN done > 0 THEN round(cost / done, 6) END,
+            'first_start', first_start,
+            'last_finish', last_finish,
+            'work_seconds_total', round(work_seconds::numeric, 1),
+            'rows_per_hour_work_time', CASE WHEN work_seconds > 0 THEN round((done / (work_seconds / 3600.0))::numeric, 1) END,
+            'wall_clock_seconds', CASE WHEN first_start IS NOT NULL AND last_finish IS NOT NULL
+                                       THEN round(extract(epoch FROM (last_finish - first_start))::numeric, 1) END,
+            'rows_per_hour_wall_clock', CASE WHEN last_finish > first_start
+                                             THEN round((done / (extract(epoch FROM (last_finish - first_start)) / 3600.0))::numeric, 1) END
+          ) ORDER BY ord) FROM stages), '[]'::json),
+        'total', json_build_object(
+            'cost_usd', (SELECT round(COALESCE(sum(cost), 0), 4) FROM stages),
+            'rows_done', (SELECT COALESCE(sum(done), 0) FROM stages),
+            'cost_usd_per_ready_person', (SELECT CASE WHEN (SELECT count(*) FROM ppl WHERE final_status = 'READY') > 0
+                 THEN round(sum(cost) / (SELECT count(*) FROM ppl WHERE final_status = 'READY'), 4) END FROM stages)),
+        'people', json_build_object(
+            'total', (SELECT count(*) FROM ppl),
+            'ready', (SELECT count(*) FROM ppl WHERE final_status = 'READY'),
+            'stopped', (SELECT count(*) FROM ppl WHERE final_status = 'STOPPED'),
+            'pending', (SELECT count(*) FROM ppl WHERE final_status IS NULL))
+      ) AS text) AS report_json
+
+  - id: format
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - report
+      - text
+    script: |
+      (function() {
+      var RAW = {{ outputs.collect.row.report_json | toJson }};
+      var r = JSON.parse(RAW);
+      function n(v, d) { return (v === null || v === undefined) ? 'n/a' : (d === undefined ? String(v) : Number(v).toFixed(d)); }
+      function t(v) { return v ? String(v).replace('T', ' ').slice(0, 19) : 'n/a'; }
+      var lines = [];
+      lines.push('Cost report, list ' + r.list_id + ' (bucket ' + r.bucket + ')');
+      lines.push('rows/h work-time = rows per worker-hour (sum of per-row durations); rows/h wall-clock = first start to last finish.');
+      r.stages.forEach(function(s) {
+        lines.push(s.stage + ': rows ' + s.rows_done + ' (OK ' + s.ok + ', stopped ' + s.stopped + ', error ' + s.error + ')'
+          + ' | cost $' + n(s.cost_usd, 4) + ', avg $' + n(s.avg_cost_usd_per_row, 4) + ' per row'
+          + ' | first start ' + t(s.first_start) + ', last finish ' + t(s.last_finish)
+          + ' | rows/h work-time ' + n(s.rows_per_hour_work_time, 1) + ' (work ' + n(s.work_seconds_total, 0) + ' s)'
+          + ', rows/h wall-clock ' + n(s.rows_per_hour_wall_clock, 1) + ' (wall ' + n(s.wall_clock_seconds, 0) + ' s)');
+      });
+      lines.push('TOTAL: cost $' + n(r.total.cost_usd, 4) + ', rows ' + r.total.rows_done
+        + ', cost per READY person $' + n(r.total.cost_usd_per_ready_person, 4));
+      lines.push('PEOPLE: total ' + r.people.total + ', READY ' + r.people.ready + ', STOPPED ' + r.people.stopped + ', pending ' + r.people.pending);
+      return {report: JSON.stringify(r), text: lines.join('\n')};
+      })
+
+  - id: print
+    type: io.kestra.plugin.core.log.Log
+    message: "{{ outputs.format.outputs.text }}"
+
+outputs:
+  - id: report
+    type: JSON
+    value: "{{ outputs.format.outputs.report }}"
+
+  - id: log
+    type: STRING
+    value: "{{ outputs.format.outputs.text }}"

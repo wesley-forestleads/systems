@@ -1,0 +1,63 @@
+id: s1_run_all
+namespace: forestleads.leadgen
+
+description: |
+  Runs Stage 1 (s1_scrape_companies) batch after batch, one at a time, until the list is done.
+  Each batch scrapes up to batch_size companies and saves every company as it finishes,
+  so stopping this flow loses nothing: start it again and it carries on with what is left.
+  A batch that finds no companies left finishes in a few seconds and costs nothing.
+  To stop early: kill this execution in the Kestra UI (the batch in progress is killed with it).
+
+concurrency:
+  behavior: FAIL
+  limit: 1
+
+labels:
+  stage: s1
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to enrich.
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Only people in this bucket of the list.
+
+  - id: batches
+    type: INT
+    defaults: 22
+    description: How many batches to run, one after another.
+
+  - id: batch_size
+    type: INT
+    defaults: 500
+    description: Companies per batch.
+
+  - id: concurrency
+    type: INT
+    defaults: 16
+    description: How many companies are scraped at the same time inside a batch.
+
+tasks:
+  # Step 1. Run the batches one after another. A failed batch does not stop the next one.
+  - id: run_batches
+    type: io.kestra.plugin.core.flow.Loop
+    values: "{{ range(1, inputs.batches) | toJson }}"
+    concurrencyLimit: 1
+    tasks:
+      - id: run_one_batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s1_scrape_companies
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ inputs.list_id }}"
+          bucket: "{{ inputs.bucket }}"
+          batch_size: "{{ inputs.batch_size }}"
+          concurrency: "{{ inputs.concurrency }}"
