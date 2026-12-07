@@ -5,6 +5,8 @@ description: |
   Given a company domain, return clean text of the homepage plus up to 5 useful inner pages,
   with cost and the provider that served each page (treg treg.web.extract).
   Never fails on an unreadable site: it returns ok=false and an error text instead.
+  Page replies are saved to internal storage (Download) and each page's text is capped at 30,000 characters right away,
+  so no task output goes over Kestra's 1 MB message limit.
 
 inputs:
   - id: domain
@@ -36,8 +38,10 @@ tasks:
       })
 
   # Step 2. Read the homepage through treg's routed scrape.
+  # Download (not Request) so the reply goes to internal storage and not into the task output: some sites return 1 to 4 MB.
   - id: scrape_homepage
-    type: io.kestra.plugin.core.http.Request
+    type: io.kestra.plugin.core.http.Download
+    failOnEmptyResponse: false
     uri: https://treg.to/call/treg.web.extract
     method: POST
     contentType: application/json
@@ -55,6 +59,57 @@ tasks:
     timeout: PT90S
     allowFailure: true
 
+  # Step 2b. Cap the homepage text as soon as it is fetched. Later steps use this small copy.
+  - id: cap_homepage
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - body
+    script: |
+      (function() {
+      // Keep only what the next steps need from one treg reply: the page text capped at PAGE_CAP characters, the
+      // billing info and any error text. The raw reply (1 to 4 MB on some sites) stays in internal storage and never
+      // becomes a task output (Kestra's message limit is 1 MB).
+      var PAGE_CAP = 30000;
+      var RAW = {{ ((outputs.scrape_homepage.uri ?? '') == '' ? null : read(outputs.scrape_homepage.uri)) | toJson }};
+      var TEXT_KEYS = ['markdown', 'full_content', 'raw_content', 'content', 'text', 'fit_markdown', 'raw_markdown'];
+      function longest(o, d) {
+        var best = '';
+        if (d > 6 || o === null || typeof o !== 'object') return best;
+        if (Array.isArray(o)) {
+          for (var i = 0; i < Math.min(o.length, 20); i++) {
+            var c = longest(o[i], d + 1);
+            if (c.length > best.length) best = c;
+          }
+          return best;
+        }
+        Object.keys(o).forEach(function (k) {
+          var v = o[k];
+          if (typeof v === 'string' && TEXT_KEYS.indexOf(k) >= 0) {
+            if (v.length > best.length) best = v;
+          } else if (v !== null && typeof v === 'object') {
+            var c2 = longest(v, d + 1);
+            if (c2.length > best.length) best = c2;
+          }
+        });
+        return best;
+      }
+      var b = null;
+      if (typeof RAW === 'string') {
+        try { b = JSON.parse(RAW); } catch (e) { b = null; }
+      } else {
+        b = RAW;
+      }
+      if (!b || typeof b !== 'object') {
+        return {body: (RAW === null || RAW === undefined) ? '' : String(RAW).slice(0, 2000)};
+      }
+      var pages = (b.output && Array.isArray(b.output.pages)) ? b.output.pages : [];
+      var slim = {_treg: b._treg || {}, output: {pages: pages.length ? [{markdown: longest(pages, 0).slice(0, PAGE_CAP)}] : []}};
+      ['error', 'message', 'detail', 'reason'].forEach(function (k) {
+        if (b[k]) slim[k] = (typeof b[k] === 'string') ? b[k].slice(0, 500) : JSON.stringify(b[k]).slice(0, 500);
+      });
+      return {body: JSON.stringify(slim)};
+      })
+
   # Step 3. Check the homepage text and choose up to 5 inner pages worth reading (keyword rules over its links).
   # Also keeps the same-site links that matched no keyword, and says whether a site map is needed (fewer than 3 picks).
   - id: choose_inner_pages
@@ -70,7 +125,7 @@ tasks:
       - needs_site_map
     script: |
       (function() {
-      var RESP = {{ (outputs.scrape_homepage.body ?? null) | toJson }};
+      var RESP = {{ ((outputs.scrape_homepage.uri ?? '') == '' ? null : read(outputs.scrape_homepage.uri)) | toJson }};
       var CODE = {{ (outputs.scrape_homepage.code ?? null) | toJson }};
       var DOMAIN = {{ outputs.clean_domain.outputs.domain | toJson }};
       var MAX_INNER = 5;
@@ -240,7 +295,7 @@ tasks:
 
       return {
         ok: isOk,
-        text: isOk ? md : '',
+        text: isOk ? md.slice(0, 30000) : '',
         provider: tr.served_by || '',
         cost_usd: Math.round(((Number(tr.charged_micro) || 0) / 1e6) * 1e6) / 1e6,
         error: err,
@@ -590,13 +645,14 @@ tasks:
     outputs:
       - id: body
         type: STRING
-        value: "{{ outputs.scrape_inner_page.body ?? '' }}"
+        value: "{{ outputs.cap_inner_page.outputs.body ?? '' }}"
       - id: code
         type: STRING
         value: "{{ outputs.scrape_inner_page.code ?? '' }}"
     tasks:
       - id: scrape_inner_page
-        type: io.kestra.plugin.core.http.Request
+        type: io.kestra.plugin.core.http.Download
+        failOnEmptyResponse: false
         uri: https://treg.to/call/treg.web.extract
         method: POST
         contentType: application/json
@@ -614,6 +670,57 @@ tasks:
         timeout: PT90S
         allowFailure: true
 
+      # Cap this page's text as soon as it is fetched (see cap_homepage).
+      - id: cap_inner_page
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - body
+        script: |
+          (function() {
+          // Keep only what the next steps need from one treg reply: the page text capped at PAGE_CAP characters, the
+          // billing info and any error text. The raw reply (1 to 4 MB on some sites) stays in internal storage and never
+          // becomes a task output (Kestra's message limit is 1 MB).
+          var PAGE_CAP = 30000;
+          var RAW = {{ ((outputs.scrape_inner_page.uri ?? '') == '' ? null : read(outputs.scrape_inner_page.uri)) | toJson }};
+          var TEXT_KEYS = ['markdown', 'full_content', 'raw_content', 'content', 'text', 'fit_markdown', 'raw_markdown'];
+          function longest(o, d) {
+            var best = '';
+            if (d > 6 || o === null || typeof o !== 'object') return best;
+            if (Array.isArray(o)) {
+              for (var i = 0; i < Math.min(o.length, 20); i++) {
+                var c = longest(o[i], d + 1);
+                if (c.length > best.length) best = c;
+              }
+              return best;
+            }
+            Object.keys(o).forEach(function (k) {
+              var v = o[k];
+              if (typeof v === 'string' && TEXT_KEYS.indexOf(k) >= 0) {
+                if (v.length > best.length) best = v;
+              } else if (v !== null && typeof v === 'object') {
+                var c2 = longest(v, d + 1);
+                if (c2.length > best.length) best = c2;
+              }
+            });
+            return best;
+          }
+          var b = null;
+          if (typeof RAW === 'string') {
+            try { b = JSON.parse(RAW); } catch (e) { b = null; }
+          } else {
+            b = RAW;
+          }
+          if (!b || typeof b !== 'object') {
+            return {body: (RAW === null || RAW === undefined) ? '' : String(RAW).slice(0, 2000)};
+          }
+          var pages = (b.output && Array.isArray(b.output.pages)) ? b.output.pages : [];
+          var slim = {_treg: b._treg || {}, output: {pages: pages.length ? [{markdown: longest(pages, 0).slice(0, PAGE_CAP)}] : []}};
+          ['error', 'message', 'detail', 'reason'].forEach(function (k) {
+            if (b[k]) slim[k] = (typeof b[k] === 'string') ? b[k].slice(0, 500) : JSON.stringify(b[k]).slice(0, 500);
+          });
+          return {body: JSON.stringify(slim)};
+          })
+
   # Step 5. Drop empty and duplicate pages, join the text, add up the cost.
   - id: combine_pages
     type: io.kestra.plugin.graalvm.js.Eval
@@ -627,7 +734,7 @@ tasks:
       (function() {
       var DOMAIN = {{ outputs.clean_domain.outputs.domain | toJson }};
       var MAX_CHARS = {{ inputs.max_chars }};
-      var HOME = {{ (outputs.scrape_homepage.body ?? null) | toJson }};
+      var HOME = {{ (outputs.cap_homepage.outputs.body ?? null) | toJson }};
       var HOME_CODE = {{ (outputs.scrape_homepage.code ?? null) | toJson }};
       var JEV_COST = Number({{ (outputs.merge_page_choices.outputs.jev_cost_usd ?? 0) | toJson }}) || 0;
       var MAP_COST = Number({{ (outputs.choose_from_site_map.outputs.site_map_cost_usd ?? 0) | toJson }}) || 0;

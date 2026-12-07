@@ -10,7 +10,7 @@ description: |
   and at least one person in public.enrich_people with email_status OK. Retry: retry_errors true also picks pers_status ERROR.
   Order: scrape_started_at (the order stage 1 scraped them in). Only one batch runs at a time (flow concurrency 1).
   dry_run true: picks and counts only. Calls nothing, writes nothing, and outputs would_process and estimated_cost_usd
-  (variable est_cost_per_company, a peak-hours estimate of DeepSeek cost).
+  (variable est_cost_per_company, a peak-hours estimate of DeepSeek cost). Both are computed in SQL, so nothing big travels through Kestra.
   Needs secret DEEPSEEK_API_KEY (read by personalize_company). Untested with a real key.
 
 concurrency:
@@ -60,6 +60,7 @@ tasks:
   # characters) is read inside each iteration so it never travels through the Loop values.
   - id: pick_companies
     type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ not inputs.dry_run }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -89,7 +90,7 @@ tasks:
   # Step 2. Personalize each picked company and save its row straight away. Skipped on a dry run or an empty pick.
   - id: personalize_each_company
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ outputs.pick_companies.size > 0 and inputs.dry_run == false }}"
+    runIf: "{{ (outputs.pick_companies.size ?? 0) > 0 and inputs.dry_run == false }}"
     values: "{{ outputs.pick_companies.rows | toJson }}"
     concurrencyLimit: "{{ inputs.concurrency }}"
     transmitFailed: false
@@ -267,7 +268,9 @@ tasks:
     parameters:
       list_id: "{{ inputs.list_id }}"
       batch_id: "{{ execution.id }}"
-      picked: "{{ outputs.pick_companies.size }}"
+      picked: "{{ outputs.pick_companies.size ?? 0 }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
       dry_run: "{{ inputs.dry_run }}"
       est_cost: "{{ vars.est_cost_per_company }}"
     sql: |
@@ -289,15 +292,29 @@ tasks:
             AND EXISTS (SELECT 1 FROM {{ vars.people_table }} p
                          WHERE p.list_id = e.list_id AND p.company_id = e.company_id AND p.email_status = 'OK')
         ) AS remaining,
-        CASE WHEN CAST(:dry_run AS boolean) THEN CAST(:picked AS integer) ELSE 0 END AS would_process,
-        CASE WHEN CAST(:dry_run AS boolean)
-             THEN CAST(round(CAST(:picked AS numeric) * CAST(:est_cost AS numeric), 6) AS double precision)
-             ELSE CAST(0 AS double precision) END AS estimated_cost_usd
+        dr.would_process AS would_process,
+        CAST(round(CAST(dr.would_process AS numeric) * CAST(:est_cost AS numeric), 6) AS double precision) AS estimated_cost_usd
+      FROM (
+        -- Dry run only: how many companies the pick would return (same conditions as pick_companies, capped by batch_size),
+        -- counted here in SQL so no company list travels through Kestra (1 MB message limit). 0 on a real run.
+        SELECT CASE WHEN CAST(:dry_run AS boolean) THEN (
+          SELECT count(*) FROM (
+            SELECT 1 FROM {{ vars.results_table }} e
+            WHERE e.list_id = CAST(:list_id AS bigint)
+              AND e.scrape_status = 'OK' AND e.icp_status = 'OK' AND e.icp_fit = true
+              AND (e.pers_status IS NULL
+                   OR (CAST(:retry_errors AS boolean) AND e.pers_status = 'ERROR'))
+              AND EXISTS (SELECT 1 FROM {{ vars.people_table }} p
+                           WHERE p.list_id = e.list_id AND p.company_id = e.company_id AND p.email_status = 'OK')
+            LIMIT CAST(:batch_size AS integer)
+          ) q
+        ) ELSE 0 END AS would_process
+      ) dr
 
   - id: log_summary
     type: io.kestra.plugin.core.log.Log
     message: >-
-      {{ inputs.dry_run ? 'DRY RUN, nothing was called or written. ' : '' }}Batch {{ execution.id }}: picked {{ outputs.pick_companies.size }},
+      {{ inputs.dry_run ? 'DRY RUN, nothing was called or written. ' : '' }}Batch {{ execution.id }}: picked {{ outputs.pick_companies.size ?? 0 }},
       OK {{ outputs.summarize.row.ok_count }}, ERROR {{ outputs.summarize.row.error_count }},
       cost USD {{ outputs.summarize.row.cost_usd }},
       tokens in {{ outputs.summarize.row.input_tokens }} / out {{ outputs.summarize.row.output_tokens }},
@@ -308,7 +325,7 @@ tasks:
 outputs:
   - id: picked
     type: INT
-    value: "{{ outputs.pick_companies.size }}"
+    value: "{{ outputs.pick_companies.size ?? 0 }}"
 
   - id: ok_count
     type: INT

@@ -12,7 +12,7 @@ description: |
   email_status: OK = a verified deliverable email was found; STOPPED = no usable email, for a known reason;
   ERROR = the subflow failed or a provider failed (bouncer failed, trykitt failed), retried later.
   dry_run = true: picks and counts only. It calls nothing, writes nothing, and reports how many people it would process,
-  how many have an Apollo email, and an estimated cost (the find rate in variables is a guess).
+  how many have an Apollo email, and an estimated cost (find rate in variables, measured 0.18). The counts and cost come from one SQL aggregate (small result).
   Reads public.contact_emails but never writes to it. Does not touch final_status, final_reason, finalized_at.
 
 concurrency:
@@ -65,9 +65,9 @@ variables:
   # Prices for the dry-run estimate (same as in forestleads.tools.find_verify_email).
   bouncer_usd_per_call: "0.008"
   trykitt_usd_per_find: "0.005"
-  # GUESS: share of people without an Apollo email for whom TryKitt finds an email (each find is then also verified by Bouncer).
-  # Not measured. Change it here once a real batch shows the true rate.
-  assumed_find_rate: "0.6"
+  # Share of people without an Apollo email for whom TryKitt finds an email (each find is then also verified by Bouncer).
+  # Measured on 254 people: 0.18.
+  assumed_find_rate: "0.18"
 
 tasks:
   # Step 1. Pick the next batch: people of the work set (list + bucket, not on the Global Exclude List) whose company passed
@@ -76,6 +76,7 @@ tasks:
   # at most one primary work email per person in list 75 today, the tie-break is a safeguard). Blank emails count as none.
   - id: pick_people
     type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ not inputs.dry_run }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -128,45 +129,84 @@ tasks:
       ORDER BY ct.id
       LIMIT CAST(:batch_size AS integer)
 
-  # Step 1b. Dry run only: count what a real run would do and estimate the cost. Calls nothing, writes nothing.
+  # Step 1b. Dry run only: count what a real run would do and estimate the cost, in SQL, so only a few numbers come back
+  # (a full people list is over Kestra's 1 MB message limit). Same filters as pick_people. Calls nothing, writes nothing.
   - id: dry_report
-    type: io.kestra.plugin.graalvm.js.Eval
+    type: io.kestra.plugin.jdbc.postgresql.Query
     runIf: "{{ inputs.dry_run }}"
-    outputs:
-      - would_process
-      - with_apollo_email
-      - without_apollo_email
-      - estimated_cost_usd
-    script: |
-      (function() {
-      var ROWS = {{ outputs.pick_people.rows | toJson }};
-      var B = parseFloat({{ vars.bouncer_usd_per_call | toJson }});
-      var T = parseFloat({{ vars.trykitt_usd_per_find | toJson }});
-      var RATE = parseFloat({{ vars.assumed_find_rate | toJson }});
-      var rows = Array.isArray(ROWS) ? ROWS : [];
-      var withApollo = 0;
-      for (var i = 0; i < rows.length; i++) {
-        var e = rows[i].apollo_email;
-        if (e !== null && e !== undefined && String(e).trim() !== '') withApollo++;
-      }
-      var without = rows.length - withApollo;
-      // With an Apollo email: 1 Bouncer call. Without: 1 TryKitt call (paid only when it finds an email, assumed RATE of the time),
-      // and each found email gets 1 Bouncer call.
-      var cost = withApollo * B + without * RATE * (T + B);
-      return {
-        would_process: rows.length,
-        with_apollo_email: withApollo,
-        without_apollo_email: without,
-        estimated_cost_usd: Math.round(cost * 10000) / 10000
-      };
-      })
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+      bouncer: "{{ vars.bouncer_usd_per_call }}"
+      trykitt: "{{ vars.trykitt_usd_per_find }}"
+      rate: "{{ vars.assumed_find_rate }}"
+    sql: |
+      WITH picked AS (
+        SELECT
+          (ae.email IS NOT NULL) AS has_apollo
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        JOIN {{ vars.companies_table }} ec
+          ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+        LEFT JOIN LATERAL (
+          SELECT btrim(ce.email) AS email
+          FROM public.contact_emails ce
+          WHERE ce.contact_id = ct.id
+            AND ce.is_primary = true
+            AND ce.kind = 'work'
+            AND ce.email IS NOT NULL
+            AND btrim(ce.email) <> ''
+          ORDER BY ce.id
+          LIMIT 1
+        ) ae ON true
+        LEFT JOIN {{ vars.results_table }} ep
+          ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+          AND lm.bucket = :bucket
+          AND ec.icp_status = 'OK'
+          AND ec.icp_fit = true
+          AND NOT EXISTS (
+            SELECT 1 FROM public.list_members x
+            WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
+          )
+          AND (
+            ep.contact_id IS NULL
+            OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
+          )
+        ORDER BY ct.id
+        LIMIT CAST(:batch_size AS integer)
+      ), c AS (
+        SELECT
+          count(*) AS would_process,
+          count(*) FILTER (WHERE has_apollo) AS with_apollo_email,
+          count(*) FILTER (WHERE NOT has_apollo) AS without_apollo_email
+        FROM picked
+      )
+      -- With an Apollo email: 1 Bouncer call. Without: 1 TryKitt call (paid only when it finds an email, share = rate),
+      -- and each found email gets 1 Bouncer call.
+      SELECT
+        would_process,
+        with_apollo_email,
+        without_apollo_email,
+        round(CAST(
+          with_apollo_email * CAST(:bouncer AS numeric)
+          + without_apollo_email * CAST(:rate AS numeric) * (CAST(:trykitt AS numeric) + CAST(:bouncer AS numeric))
+        AS numeric), 4) AS estimated_cost_usd
+      FROM c
 
   # Step 2. Find and verify one email per picked person and save the row straight away. Skipped in a dry run.
   # Each iteration: note the start time, run find_verify_email as a subflow (a failed subflow does not stop anything),
   # turn its outputs into one clean row, then upsert that row. Iterations run in parallel up to `concurrency`.
   - id: email_each_person
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ not inputs.dry_run and outputs.pick_people.size > 0 }}"
+    runIf: "{{ not inputs.dry_run and (outputs.pick_people.size ?? 0) > 0 }}"
     values: "{{ outputs.pick_people.rows | toJson }}"
     concurrencyLimit: "{{ inputs.concurrency }}"
     transmitFailed: false
@@ -413,20 +453,20 @@ tasks:
   - id: log_summary
     type: io.kestra.plugin.core.log.Log
     message: >-
-      Batch {{ execution.id }} (dry_run {{ inputs.dry_run }}): picked {{ outputs.pick_people.size }},
+      Batch {{ execution.id }} (dry_run {{ inputs.dry_run }}): picked {{ outputs.pick_people.size ?? 0 }},
       OK {{ outputs.summarize.row.ok_count }}, STOPPED {{ outputs.summarize.row.stopped_count }},
       ERROR {{ outputs.summarize.row.error_count }},
       cost USD {{ outputs.summarize.row.cost_usd }},
       remaining (no row yet) {{ outputs.summarize.row.remaining }}.
-      Dry run: would process {{ outputs.dry_report.outputs.would_process ?? 0 }},
-      with Apollo email {{ outputs.dry_report.outputs.with_apollo_email ?? 0 }},
-      without {{ outputs.dry_report.outputs.without_apollo_email ?? 0 }},
-      estimated cost USD {{ outputs.dry_report.outputs.estimated_cost_usd ?? 0 }} (find rate {{ vars.assumed_find_rate }} is a guess).
+      Dry run: would process {{ outputs.dry_report.row.would_process ?? 0 }},
+      with Apollo email {{ outputs.dry_report.row.with_apollo_email ?? 0 }},
+      without {{ outputs.dry_report.row.without_apollo_email ?? 0 }},
+      estimated cost USD {{ outputs.dry_report.row.estimated_cost_usd ?? 0 }} (assumed find rate {{ vars.assumed_find_rate }}).
 
 outputs:
   - id: picked
     type: INT
-    value: "{{ outputs.pick_people.size }}"
+    value: "{{ outputs.pick_people.size ?? 0 }}"
 
   - id: ok_count
     type: INT
@@ -450,16 +490,16 @@ outputs:
 
   - id: would_process
     type: INT
-    value: "{{ outputs.dry_report.outputs.would_process ?? 0 }}"
+    value: "{{ outputs.dry_report.row.would_process ?? 0 }}"
 
   - id: with_apollo_email
     type: INT
-    value: "{{ outputs.dry_report.outputs.with_apollo_email ?? 0 }}"
+    value: "{{ outputs.dry_report.row.with_apollo_email ?? 0 }}"
 
   - id: without_apollo_email
     type: INT
-    value: "{{ outputs.dry_report.outputs.without_apollo_email ?? 0 }}"
+    value: "{{ outputs.dry_report.row.without_apollo_email ?? 0 }}"
 
   - id: estimated_cost_usd
     type: FLOAT
-    value: "{{ outputs.dry_report.outputs.estimated_cost_usd ?? 0 }}"
+    value: "{{ outputs.dry_report.row.estimated_cost_usd ?? 0 }}"
