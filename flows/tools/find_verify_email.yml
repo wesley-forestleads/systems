@@ -7,15 +7,23 @@ description: |
   2. Apollo email empty: find an email with TryKitt (full name, company domain, LinkedIn URL), then verify the found email with Bouncer.
   3. final_email = Apollo email if Bouncer says deliverable, else TryKitt email if Bouncer says deliverable, else empty.
   4. Kept on purpose: an Apollo email that Bouncer grades risky, undeliverable or unknown does NOT fall back to TryKitt.
+  5. Colleague guard (added 2026-12-07): after TryKitt returns an email and BEFORE Bouncer, the email is checked in the leads DB.
+     If it already exists in public.contact_emails for a different contact, or is already the final email of another person in
+     public.enrich_people (email_status OK or final_status READY), it is rejected with stop_reason "email belongs to another person"
+     and Bouncer is not called (no Bouncer cost). Needs the optional input contact_id (the person being enriched); when it is empty,
+     any existing holder counts as "another person". If the DB check itself fails, the flow carries on as before (the s5 guard
+     "one READY person per email" is the backstop). Only TryKitt finds are checked, never the Apollo email.
   Only the exact verdict "deliverable" counts as sendable. Accept-all domains can come back "deliverable";
   the flag is_accept_all is surfaced but the rule is not changed.
   Never fails the execution on a provider error or timeout: it returns final_email empty and a stop_reason.
   stop_reason: empty, or one of: apollo email not deliverable, no email found, found email not deliverable,
-  missing name or domain, bouncer failed, trykitt failed.
+  missing name or domain, email belongs to another person, bouncer failed, trykitt failed.
   Tested live 2026-12-06 (see revision notes).
-  Secrets: BOUNCER_API_KEY, TRYKITT_API_KEY (own_key route), TREG_TOKEN (treg route only).
+  Secrets: BOUNCER_API_KEY, TRYKITT_API_KEY (own_key route), TREG_TOKEN (treg route only), LEADSDB_USER and LEADSDB_PASSWORD
+  (read-only use of the guard query; the role needs SELECT on public.contact_emails and public.enrich_people).
 
 variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   # own_key = TryKitt API with TRYKITT_API_KEY (default). treg = treg.to/call/trykitt.people.email.find with TREG_TOKEN.
   trykitt_route: own_key
   # Prices used for cost_usd. Bouncer: smallest pay-as-you-go pack, $8 per 1,000 credits (larger packs go down to $0.002).
@@ -55,6 +63,16 @@ inputs:
     type: STRING
     defaults: ""
     description: Email from Apollo. May be empty.
+
+  - id: contact_id
+    type: STRING
+    defaults: ""
+    description: The contact being enriched (public.contacts.id). Optional; used only by the colleague guard.
+
+  - id: list_id
+    type: STRING
+    defaults: ""
+    description: The list being enriched. Optional; for logs only.
 
 tasks:
   # Step 1. Verify the Apollo email with Bouncer (GET /v1.1/email/verify?email=..., key in x-api-key header).
@@ -190,10 +208,37 @@ tasks:
       return out;
       })
 
-  # Step 4. Verify the found email with Bouncer. Runs only when TryKitt returned an email.
+  # Step 3b. Colleague guard. Runs only when TryKitt returned an email. Is the email already owned by a different contact
+  # (public.contact_emails, UNIQUE email) or already the final email of another person in public.enrich_people?
+  # taken_by is '' (free), 'contact_emails' or 'enrich_people'. If this task fails, taken_by is missing and the flow goes on (fail open).
+  - id: check_found_email
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ outputs.read_found_email.outputs.has_email }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    allowFailure: true
+    timeout: PT30S
+    parameters:
+      email: "{{ outputs.read_found_email.outputs.email }}"
+      contact_id: "{{ inputs.contact_id | trim }}"
+    sql: |
+      SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM public.contact_emails ce
+                     WHERE ce.email = lower(btrim(:email))
+                       AND ce.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)) THEN 'contact_emails'
+        WHEN EXISTS (SELECT 1 FROM public.enrich_people ep
+                     WHERE lower(btrim(ep.final_email)) = lower(btrim(:email))
+                       AND ep.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)
+                       AND (ep.email_status = 'OK' OR ep.final_status = 'READY')) THEN 'enrich_people'
+        ELSE ''
+      END AS taken_by
+
+  # Step 4. Verify the found email with Bouncer. Runs only when TryKitt returned an email and the guard did not reject it.
   - id: verify_found_email
     type: io.kestra.plugin.core.http.Request
-    runIf: "{{ outputs.read_found_email.outputs.has_email }}"
+    runIf: "{{ outputs.read_found_email.outputs.has_email and ((outputs.check_found_email.row.taken_by ?? '') == '') }}"
     uri: https://api.usebouncer.com/v1.1/email/verify
     method: GET
     headers:
@@ -237,6 +282,7 @@ tasks:
       var T_HAS = {{ outputs.read_found_email.outputs.has_email | toJson }};
       var T_EMAIL = {{ outputs.read_found_email.outputs.email | toJson }};
       var T_COST = {{ outputs.read_found_email.outputs.cost_usd | toJson }};
+      var T_TAKEN = {{ (outputs.check_found_email.row.taken_by ?? '') | toJson }};
       var STATUSES = ['deliverable', 'risky', 'undeliverable', 'unknown'];
 
       function parseBody(b) {
@@ -260,14 +306,15 @@ tasks:
       var apolloEmail = String(APOLLO || '').trim();
       var hasApollo = apolloEmail !== '';
       var A = hasApollo ? bouncer(A_BODY, A_CODE) : {ok: false, status: '', reason: '', acceptAll: false};
-      var F = T_HAS ? bouncer(F_BODY, F_CODE) : {ok: false, status: '', reason: '', acceptAll: false};
+      var T_TAKEN_BAD = T_HAS && String(T_TAKEN || '') !== '';   // colleague guard rejected the found email: Bouncer was not called
+      var F = (T_HAS && !T_TAKEN_BAD) ? bouncer(F_BODY, F_CODE) : {ok: false, status: '', reason: '', acceptAll: false};
 
       var res = {final_email: '', source: 'none', stop_reason: '', apollo_status: A.status, apollo_reason: A.reason,
         trykitt_email: T_HAS ? T_EMAIL : '', trykitt_status: F.status, is_accept_all: false,
         bouncer_calls: 0, trykitt_calls: 0, cost_usd: 0};
 
       // Calls made. A Bouncer "unknown" verdict is not charged (Bouncer pricing page); a failed call is not counted as charged.
-      var bouncerCalls = (hasApollo ? 1 : 0) + (T_HAS ? 1 : 0);
+      var bouncerCalls = (hasApollo ? 1 : 0) + ((T_HAS && !T_TAKEN_BAD) ? 1 : 0);
       var charged = ((A.ok && A.status !== 'unknown') ? 1 : 0) + ((F.ok && F.status !== 'unknown') ? 1 : 0);
       res.bouncer_calls = bouncerCalls;
       res.trykitt_calls = T_RAN ? 1 : 0;
@@ -295,6 +342,8 @@ tasks:
         res.stop_reason = 'trykitt failed';
       } else if (!T_HAS) {
         res.stop_reason = 'no email found';
+      } else if (T_TAKEN_BAD) {
+        res.stop_reason = 'email belongs to another person';
       } else {
         res.is_accept_all = F.acceptAll;
         if (!F.ok) {

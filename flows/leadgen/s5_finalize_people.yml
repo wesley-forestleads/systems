@@ -9,6 +9,11 @@ description: |
                and a variable_1 (pers_status OK).
     STOPPED  = the first of these that applies: "site unreadable" (scrape STOPPED), "not a fit (<gate>)"
                (icp OK and icp_fit false), "no sendable email (<stop_reason>)" (email STOPPED), "no first name".
+             One READY person per email: when several people would be READY with the same final_email, the owner of the
+             address in public.contact_emails is kept, else the Apollo-sourced row, else the lowest contact_id; the others are
+             STOPPED with final_reason "duplicate email" (worked out again at every run, so it follows later changes).
+    Kept as they are: rows already STOPPED with final_reason "email belongs to another person" or "duplicate person"
+             (set by the list 75 cleanup, sql/008, and by the stage-0 dedupe). Without this the next run would put them back to READY.
     NULL     = everything else (not finished yet, or an ERROR that should be retried). Errors are never marked STOPPED.
   Only final_status, final_reason, finalized_at, company_id and updated_at are written. The email columns are never touched.
   A person gets a new row only when the result is READY or STOPPED, so people who are still pending are not given an
@@ -63,33 +68,54 @@ tasks:
           )
         ORDER BY lm.contact_id
       ),
-      calc AS (
-        SELECT b.contact_id, b.company_id, (p.contact_id IS NOT NULL) AS has_row,
+      calc0 AS (
+        SELECT b.contact_id, b.company_id, (p.contact_id IS NOT NULL) AS has_row, p.final_email, p.email_source,
           CASE
             WHEN c.scrape_status = 'STOPPED' THEN 'STOPPED'
             WHEN c.icp_status = 'OK' AND c.icp_fit = false THEN 'STOPPED'
             WHEN p.email_status = 'STOPPED' THEN 'STOPPED'
+            WHEN p.final_status = 'STOPPED' AND p.final_reason IN ('email belongs to another person', 'duplicate person') THEN 'STOPPED'
             WHEN btrim(COALESCE(b.first_name, '')) = '' THEN 'STOPPED'
             WHEN p.email_status = 'OK' AND btrim(COALESCE(p.final_email, '')) <> ''
                  AND c.pers_status = 'OK'
                  AND btrim(COALESCE(c.personalization, '')) <> ''
                  AND btrim(COALESCE(c.variable_1, '')) <> '' THEN 'READY'
             ELSE NULL
-          END AS new_status,
+          END AS cand_status,
           CASE
             WHEN c.scrape_status = 'STOPPED' THEN 'site unreadable'
             WHEN c.icp_status = 'OK' AND c.icp_fit = false
               THEN 'not a fit' || CASE WHEN btrim(COALESCE(c.icp_gate, '')) <> '' THEN ' (' || btrim(c.icp_gate) || ')' ELSE '' END
+            WHEN p.email_status = 'STOPPED' AND p.stop_reason = 'duplicate person' THEN 'duplicate person'
             WHEN p.email_status = 'STOPPED'
               THEN 'no sendable email' || CASE WHEN btrim(COALESCE(p.stop_reason, '')) <> '' THEN ' (' || btrim(p.stop_reason) || ')' ELSE '' END
+            WHEN p.final_status = 'STOPPED' AND p.final_reason IN ('email belongs to another person', 'duplicate person') THEN p.final_reason
             WHEN btrim(COALESCE(b.first_name, '')) = '' THEN 'no first name'
             ELSE NULL
-          END AS new_reason
+          END AS cand_reason
         FROM base b
         LEFT JOIN {{ vars.people_table }} p
           ON p.list_id = CAST(:list_id AS bigint) AND p.contact_id = b.contact_id
         LEFT JOIN {{ vars.companies_table }} c
           ON c.list_id = CAST(:list_id AS bigint) AND c.company_id = b.company_id
+      ),
+      -- One READY person per email. Rank the would-be READY people that share an address: the owner of the address in
+      -- contact_emails first, then an Apollo-sourced row, then the lowest contact_id. Rank 2 and up become STOPPED "duplicate email".
+      ranked AS (
+        SELECT k0.*,
+          row_number() OVER (
+            PARTITION BY CASE WHEN k0.cand_status = 'READY' THEN lower(btrim(k0.final_email)) END
+            ORDER BY EXISTS (SELECT 1 FROM public.contact_emails oe
+                             WHERE oe.email = lower(btrim(k0.final_email)) AND oe.contact_id = k0.contact_id) DESC,
+                     (k0.email_source = 'apollo') DESC,
+                     k0.contact_id) AS email_rank
+        FROM calc0 k0
+      ),
+      calc AS (
+        SELECT r.contact_id, r.company_id, r.has_row,
+          CASE WHEN r.cand_status = 'READY' AND r.email_rank > 1 THEN 'STOPPED' ELSE r.cand_status END AS new_status,
+          CASE WHEN r.cand_status = 'READY' AND r.email_rank > 1 THEN 'duplicate email' ELSE r.cand_reason END AS new_reason
+        FROM ranked r
       )
       INSERT INTO {{ vars.people_table }} AS t (list_id, contact_id, company_id, final_status, final_reason, finalized_at, updated_at)
       SELECT CAST(:list_id AS bigint), k.contact_id, k.company_id, k.new_status, k.new_reason,

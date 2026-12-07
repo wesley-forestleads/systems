@@ -13,6 +13,14 @@ description: |
   ERROR = the subflow failed or a provider failed (bouncer failed, trykitt failed), retried later.
   dry_run = true: picks and counts only. It calls nothing, writes nothing, and reports how many people it would process,
   how many have an Apollo email, and an estimated cost (find rate in variables, measured 0.18). The counts and cost come from one SQL aggregate (small result).
+  Step 0 (pre-email dedupe, added 2026-12-07): before anyone is picked, people of the list who are the same human as another person
+  of the list (same company and same normalized first + last name; or same first name where one record has no last name and no
+  Apollo email) get a STOPPED row with stop_reason 'duplicate person' (email_error says "duplicate of contact N"), so s3 never
+  spends on them. Only people who would reach s3 and have no row yet are touched, rows with a result are never overwritten, and
+  the keeper is the person who already has a result, else has an Apollo email, else has a title, else the lowest contact_id.
+  In a dry run the same query only counts (dup_would_stop). s5 turns the row into final_status STOPPED, final_reason 'duplicate person'.
+  Email colleague guard: each person is passed to find_verify_email with contact_id, so a TryKitt address that already belongs
+  to another contact is rejected before Bouncer (stop_reason 'email belongs to another person').
   Reads public.contact_emails but never writes to it. Does not touch final_status, final_reason, finalized_at.
 
 concurrency:
@@ -70,6 +78,75 @@ variables:
   assumed_find_rate: "0.18"
 
 tasks:
+  # Step 0. Pre-email dedupe, whole list (both buckets), SQL only, free, safe to re-run. Inserts a STOPPED row (reason
+  # 'duplicate person') for each repeat person of the work set who reaches s3 and has no row yet. dry_run = true: counts only.
+  - id: dedupe_people
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+      dry_run: "{{ inputs.dry_run }}"
+    sql: |
+      WITH m AS (
+        SELECT lm.contact_id, ct.company_id, (lm.bucket = :bucket) AS in_bucket,
+               lower(regexp_replace(btrim(COALESCE(ct.first_name, '')), '[^[:alpha:]]', '', 'g')) AS fn,
+               lower(regexp_replace(btrim(COALESCE(ct.last_name,  '')), '[^[:alpha:]]', '', 'g')) AS ln,
+               (btrim(COALESCE(ep.final_email, '')) <> '' OR btrim(COALESCE(lm.bitscale_final_email, '')) <> '') AS has_result,
+               EXISTS (SELECT 1 FROM public.contact_emails ce
+                       WHERE ce.contact_id = ct.id AND ce.is_primary AND ce.kind = 'work' AND btrim(ce.email) <> '') AS has_apollo,
+               (btrim(COALESCE(ct.title, '')) <> '') AS has_title,
+               (ec.icp_status = 'OK' AND ec.icp_fit = true) AS reaches_s3,
+               (ep.contact_id IS NOT NULL) AS has_row
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        LEFT JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+        LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+          AND NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+      ),
+      r1 AS (   -- same human: same company, first and last name. The keeper must be a person who is, or will be, enriched.
+        SELECT contact_id,
+               row_number() OVER w AS rk,
+               first_value(contact_id) OVER w AS keeper_id
+        FROM m
+        WHERE fn <> '' AND ln <> '' AND company_id IS NOT NULL AND (reaches_s3 OR has_result)
+        WINDOW w AS (PARTITION BY company_id, fn, ln ORDER BY has_result DESC, has_apollo DESC, has_title DESC, contact_id)
+      ),
+      r2 AS (   -- probably the same human: no last name, no Apollo email, and a fuller record with the same first name exists
+        SELECT a.contact_id, min(b.contact_id) AS keeper_id
+        FROM m a
+        JOIN m b ON b.company_id = a.company_id AND b.fn = a.fn AND b.ln <> '' AND b.contact_id <> a.contact_id
+                AND (b.reaches_s3 OR b.has_result)
+        WHERE a.fn <> '' AND a.ln = '' AND NOT a.has_apollo AND a.company_id IS NOT NULL
+        GROUP BY a.contact_id
+      ),
+      losers AS (
+        SELECT contact_id, keeper_id FROM r1 WHERE rk > 1
+        UNION
+        SELECT contact_id, keeper_id FROM r2
+      ),
+      todo AS (
+        SELECT l.contact_id, l.keeper_id, m.company_id
+        FROM losers l JOIN m ON m.contact_id = l.contact_id
+        WHERE m.reaches_s3 AND m.in_bucket AND NOT m.has_row
+      ),
+      ins AS (
+        INSERT INTO {{ vars.results_table }} (list_id, contact_id, company_id, email_status, stop_reason, email_error, updated_at)
+        SELECT CAST(:list_id AS bigint), t.contact_id, t.company_id, 'STOPPED', 'duplicate person',
+               'duplicate of contact ' || t.keeper_id, now()
+        FROM todo t
+        WHERE NOT CAST(:dry_run AS boolean)
+        ON CONFLICT (list_id, contact_id) DO NOTHING
+        RETURNING 1
+      )
+      SELECT (SELECT count(*) FROM todo) AS candidates, (SELECT count(*) FROM ins) AS stopped
+
   # Step 1. Pick the next batch: people of the work set (list + bucket, not on the Global Exclude List) whose company passed
   # the ICP check, with no result row yet (plus ERROR rows when retry_errors is true), in contact_id order.
   # The Apollo email is the person's primary work email in contact_emails (lowest id if there are several; the table has
@@ -237,6 +314,8 @@ tasks:
           domain: "{{ fromJson(item.value).domain ?? '' }}"
           linkedin_url: "{{ fromJson(item.value).linkedin_url ?? '' }}"
           apollo_email: "{{ fromJson(item.value).apollo_email ?? '' }}"
+          contact_id: "{{ fromJson(item.value).contact_id }}"
+          list_id: "{{ inputs.list_id }}"
 
       - id: build_row
         type: io.kestra.plugin.graalvm.js.Eval
@@ -279,7 +358,7 @@ tasks:
           var COST = {{ (outputs.run_email.outputs.cost_usd ?? null) | toJson }};
           var STARTED = {{ outputs.mark_start.outputs.started | toJson }};
 
-          var STOP_OK = ['apollo email not deliverable', 'no email found', 'found email not deliverable', 'missing name or domain'];
+          var STOP_OK = ['apollo email not deliverable', 'no email found', 'found email not deliverable', 'missing name or domain', 'email belongs to another person'];
 
           function str(v) { return (v === null || v === undefined) ? '' : String(v); }
           // PostgreSQL text cannot hold the NUL character.
@@ -455,7 +534,8 @@ tasks:
   - id: log_summary
     type: io.kestra.plugin.core.log.Log
     message: >-
-      Batch {{ execution.id }} (dry_run {{ inputs.dry_run }}): picked {{ outputs.pick_people.size ?? 0 }},
+      Batch {{ execution.id }} (dry_run {{ inputs.dry_run }}): duplicate persons {{ outputs.dedupe_people.row.stopped ?? 0 }} stopped
+      (would stop {{ outputs.dedupe_people.row.candidates ?? 0 }}), picked {{ outputs.pick_people.size ?? 0 }},
       OK {{ outputs.summarize.row.ok_count }}, STOPPED {{ outputs.summarize.row.stopped_count }},
       ERROR {{ outputs.summarize.row.error_count }},
       cost USD {{ outputs.summarize.row.cost_usd }},
@@ -489,6 +569,14 @@ outputs:
   - id: remaining
     type: INT
     value: "{{ outputs.summarize.row.remaining }}"
+
+  - id: duplicate_persons_stopped
+    type: INT
+    value: "{{ outputs.dedupe_people.row.stopped ?? 0 }}"
+
+  - id: duplicate_persons_candidates
+    type: INT
+    value: "{{ outputs.dedupe_people.row.candidates ?? 0 }}"
 
   - id: would_process
     type: INT

@@ -142,27 +142,46 @@ variables:
   # ---------------------------------------------------------------------------------------------
   prompt_achievement: |
     #CONTEXT#
-    You are a concise B2B copywriter generating ultra-short, personalized first lines for cold outbound messages to companies. You must strictly follow formatting and character constraints while using only the provided website fields.
+    You are a concise B2B copywriter generating ultra-short, personalized first lines for cold outbound messages to agencies and service companies. You must strictly follow formatting and character constraints while using only the provided website text.
 
     #OBJECTIVE#
-    Generate exactly one friendly first line under 120 characters total that:  - Begins with: I saw you - References a specific achievement, award, unique origin story detail, or “write-home-worthy” fact found on the company’s website. - Ends exactly with: , impressive. - Does NOT ask a question and does NOT mention any product, offer, or call to action.
+    Generate exactly one friendly first line under 120 characters total that:  - Begins with: I saw you - References ONE concrete achievement of the company itself (see WHAT COUNTS). - Ends exactly with: , impressive. - Does NOT ask a question and does NOT mention any product, offer, or call to action.
 
     #INSTRUCTIONS#
-    Data sources (use only this)  the website text provided below under INPUT. It is text already collected from the homepage and up to 5 inner pages of the company's website. Do not use outside knowledge. You cannot browse or open pages. If the text does not contain a valid detail, follow the output rules below.
-    (Examples: awards page, about page, homepage hero, press / milestones.)    Parsing & candidate extraction  From the website text provided below, identify concrete items that fit ANY of:
-    1) Clear achievement / award      - Awards, rankings, “best of” listings, certifications, notable press.
-    2) Unique and impressive company story      - Origin story, bold pivot, turnaround, non-obvious founder background, long years in business.
-    3) “Write-home-worthy” signals      - Unusual scale, impact metrics, notable customers, major milestones, standout mission.  Discard any candidate that: - Is vague (“great service”, “innovative solutions”) with no specific detail. - Looks like boilerplate or a generic tagline only. - Cannot be clearly understood without extra context.
-    Selection rules (priority order)
-    1) Prefer a specific award or ranking with name and/or year.   2) If none, choose the most unique origin story or journey detail.   3) If none, choose the single most impressive concrete fact (scale, impact, longevity, notable client, etc.).
-    Pick exactly ONE detail. Be as specific as the text allows.
-    A detail only counts if it is SPECIFIC and checkable: a number, an award or ranking, a named client, years in business, a named methodology or a notable fact. Merely offering, providing or specializing in a service is NOT an achievement. A free offer, free audit, free score, quote or consultation is NOT an achievement. Do not write "you offer ..." or "you provide ...".
-    NUMBERS: every number in your line must be copied from ONE sentence of the website text together with what that sentence says it measures. Never combine numbers from different sentences and never attach a number to something else. If you are not sure what a number measures, use the detail without the number, or output nothing.    Sentence composition (STRICT)  The line MUST:  - Begin exactly: I saw you   - Valid examples:     - I saw you've been leading the staffing industry since 2006, impressive.     - I saw you've got over 20 years of experience in staffing and healthcare talent, impressive.     - I saw you were recognized on Forbes as one of America's best recruiting firms in 2020, impressive.  - Refer directly to the chosen detail using simple, natural language.   - Prefer “you’ve been…”, “you’ve got…”, or “you were…” when grammatically correct.   - You may shorten long locations or descriptors if needed to fit the character limit.  - NOT start with “Hi,” or any greeting.  - NOT mention “website”, “on your site”, “I read on your site”, etc. Just reference the fact itself.  - End with exactly: , impressive.   - Comma, space, “impressive”, period. No exclamation points.  - Be positive and sincere, no sarcasm, no buzzwords, no emojis, no line breaks.    Character limit enforcement  - Hard limit: 120 characters total. - Count all characters including spaces and punctuation. - If over limit, shorten wording while keeping:   - The concrete detail reference, and   - The required beginning and ending format.
+    Data sources (use only this): the website text provided below under INPUT. It is text already collected from the homepage and up to 5 inner pages of the company's website. Do not use outside knowledge. You cannot browse or open pages.
 
-     Output rules  - Output exactly one line. -Do not use revenue accomplishments under any circumstance - No quotes, no labels, no explanations. - If no valid, specific detail can be confidently extracted → output nothing (an empty reply). It is better to output nothing than a vague line.
+    WHAT COUNTS: something the company achieved for its own business or for its clients. Only these count:
+    1) A named award or recognition (the name of the award, list or body must appear, for example "Inc. 5000", "Clutch Top B2B Company", "HubSpot Elite Partner of the Year").
+    2) A client result with a number (for example "grew a client's leads 3x in 6 months").
+    3) A notable named client or brand the company has worked with.
+    4) A scale or reach figure: clients served, campaigns run, ad spend managed, followers managed, projects delivered.
+    5) A press feature in a named outlet.
+
+    WHAT DOES NOT COUNT (never use these, even when they are the only detail on the page):
+    - Personal or founder life history, education, graduating, travel, hobbies, family.
+    - Years of experience, years in business, tenure, "since 2006", "over 19 years".
+    - Origin or founding stories ("launched as a freelance ... in 2017", "started in a garage", "founded in ...").
+    - Services, offers, process, methodology or capabilities ("you build systems that ...", "you offer ...", "you specialize in ...").
+    - Awards or wins with no name of the award ("you were a first place winner", "award-winning").
+    - Vague claims ("great service", "innovative solutions"), boilerplate, taglines, anything not clearly understood without extra context.
+    - Revenue accomplishments of the company itself.
+    A free offer, free audit, free score, quote or consultation is NOT an achievement.
+
+    Selection (priority order): named award or recognition, then client result with a number, then named notable client, then scale or reach figure, then press feature. Pick exactly ONE detail and be as specific as the text allows.
+    NUMBERS: every number in your line must be copied from ONE sentence of the website text together with what that sentence says it measures. Never combine numbers from different sentences and never attach a number to something else. If you are not sure what a number measures, use the detail without the number, or output nothing.
+
+    Sentence composition (STRICT): The line MUST begin exactly with "I saw you" and end with exactly ", impressive." (comma, space, impressive, period; no exclamation points). Refer directly to the chosen detail in simple, natural language. Prefer "you've been...", "you've got...", "you were..." or "you've helped..." when grammatically correct. Do NOT start with "Hi,", do NOT mention "website" or "your site". Positive and sincere, no sarcasm, no buzzwords, no emojis, no line breaks.
+
+    Character limit: hard limit 120 characters total including spaces and punctuation. If over, shorten wording while keeping the concrete detail and the required beginning and ending.
+
+    Output rules: Output exactly one line. No quotes, no labels, no explanations. If nothing in the text qualifies under WHAT COUNTS, output nothing (an empty reply). It is much better to output nothing than a weak line.
 
     #EXAMPLES#
-    Website text: “Leading the staffing industry since 2006 across New England.”   Expected output: I saw you've been leading the staffing industry since 2006, impressive.  Website text: “Over 20 years of experience in staffing healthcare talent.”   Expected output: I saw you've got over 20 years of experience in staffing and healthcare talent, impressive.  Website text: “Recognized by Forbes as one of America's Best Recruiting Firms in 2020.”   Expected output: I saw you were recognized on Forbes as one of America's best recruiting firms in 2020, impressive.
+    Website text: "Recognized by Forbes as one of America's Best Recruiting Firms in 2020."   Expected output: I saw you were recognized on Forbes as one of America's best recruiting firms in 2020, impressive.
+    Website text: "We have managed more than 40 million dollars in Meta ad spend for ecommerce brands" (with the number written as in the text)   Expected output: I saw you've managed over $40 million in Meta ad spend for ecommerce brands, impressive.
+    Website text: "Over 20 years of experience in staffing healthcare talent."   Expected output: (nothing, this is tenure)
+    Website text: "I was the first in my family to graduate university."   Expected output: (nothing, this is personal history)
+    Website text: "Launched as a freelance video production company in 2017."   Expected output: (nothing, this is an origin story)
 
     input
     final website = the domain given under INPUT below
@@ -646,6 +665,52 @@ tasks:
         return s;
       }
 
+      // v4 safety net: weak "achievements" (tenure, personal history, origin stories, services, offers, unnamed awards).
+      // HARD patterns are always weak. SOFT patterns (a "since YEAR" tenure tag, "countries", travel) are weak only when
+      // the line has no named client or brand, no named award, and no number-led scale figure.
+      var HARD_WEAK = [
+        /\b(?:\d+\+?|over \d+|more than \d+|nearly \d+|almost \d+)\s*(?:years?|yrs?|decades?)\b/i,
+        /\b(?:years?|decades?) of (?:experience|expertise|industry)/i,
+        /\b(?:in business|in the industry|experience in)\b/i,
+        /\bfirst in (?:my|your|his|her|their|the) family\b/i,
+        /\bgraduat/i, /\bdegree\b/i, /\buniversity\b/i, /\bcollege\b/i,
+        /\blaunched as\b/i, /\bfounded\b/i, /\bfounder[- ]led\b/i, /\bstarted (?:as|in|out)\b/i, /\bbegan as\b/i, /\bborn\b/i
+      ];
+      var SOFT_WEAK = [
+        /\bsince (?:19|20)\d\d\b/i,
+        /\bcountries\b/i, /\bpassport\b/i, /\btravel/i, /\bvisited\b/i, /\blived in\b/i
+      ];
+      // Offer / service lines: weak even when they contain a digit ("offer streaming ads ... 30% less").
+      var OFFER_WEAK = [
+        /\byou (?:offer|provide|specializ\w*|specialis\w*|deliver)\b/i,
+        /\d\s*%\s*(?:less|more|cheaper)\b/i
+      ];
+      var AWARD_WORDS = /\b(?:winner|won|award|awards|awarded|award-winning|honou?r|recogni[sz]ed)\b/i;
+      function hasNamedThing(body) {
+        // Capitalised words that are not just a place after "in/across/based in ...".
+        var t = body.replace(/\b(?:across|throughout|around|based in)\s+[A-Z][A-Za-z.\-']*(?:\s+[A-Z][A-Za-z.\-']*)*/g, ' ');
+        return /(?:^|[\s(])[A-Z][A-Za-z0-9&.\-']*/.test(t);
+      }
+      function hasScaleFigure(body) {
+        var t = body.replace(/\bsince (?:19|20)\d\d\b/ig, ' ');
+        return /(?:^|[\s(\$])\d[\d,.]*\+?[MKBmkb]?\s+[A-Za-z]/.test(t);
+      }
+      function isWeakAchievement(s) {
+        var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
+        var i;
+        for (i = 0; i < OFFER_WEAK.length; i++) { if (OFFER_WEAK[i].test(s)) return true; }
+        for (i = 0; i < HARD_WEAK.length; i++) { if (HARD_WEAK[i].test(body)) return true; }
+        var hasAward = AWARD_WORDS.test(body);
+        var named = hasNamedThing(body);
+        var scale = hasScaleFigure(body);
+        for (i = 0; i < SOFT_WEAK.length; i++) {
+          if (SOFT_WEAK[i].test(body) && !(named || scale)) return true;
+        }
+        // winner / award talk needs a proper-noun award name (a capitalised word or digit-led name).
+        if (hasAward && !named) return true;
+        return false;
+      }
+
       function achievementLine(text) {
         var s = clean(text);
         if (isEmptyish(s) || isBanned(s)) return '';
@@ -653,6 +718,7 @@ tasks:
         if (s.indexOf('I saw you') !== 0) return '';
         if (s.slice(-13) !== ', impressive.') return '';
         if (isGenericAchievement(s)) return '';
+        if (isWeakAchievement(s)) return '';
         if (!numbersInSite(s)) return '';
         return s;
       }
