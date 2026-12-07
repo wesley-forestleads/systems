@@ -125,6 +125,7 @@ tasks:
         AND (
           ep.contact_id IS NULL
           OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
+          OR (ep.email_status IS NULL AND ep.email_retries > 0)
         )
       ORDER BY ct.id
       LIMIT CAST(:batch_size AS integer)
@@ -179,6 +180,7 @@ tasks:
           AND (
             ep.contact_id IS NULL
             OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
+            OR (ep.email_status IS NULL AND ep.email_retries > 0)
           )
         ORDER BY ct.id
         LIMIT CAST(:batch_size AS integer)

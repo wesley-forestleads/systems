@@ -1,0 +1,118 @@
+id: conveyor_status
+namespace: forestleads.leadgen
+
+description: |
+  Conveyor status for one list. Read only. Returns (output status_json, and one log line) counts per stage
+  (pending / OK / STOPPED / ERROR), spend against each cap, READY people so far, and the switch state.
+  Stage counts: s1 = companies of the list's work set (list + bucket, not on list 80); s2 = scraped-OK companies;
+  s3 = people at ICP-fit companies; s4 = ICP-fit companies with at least one OK email; s5 = people of the work set.
+  For s2 and s4 "OK" is the saved status OK (s2 also shows how many are a fit). "retrying" counts rows put back for their one retry.
+
+labels:
+  pipeline: conveyor
+
+inputs:
+  - id: list_id
+    type: INT
+    description: List to report on.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+
+tasks:
+  - id: status
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+    sql: |
+      WITH cv AS (SELECT * FROM public.enrich_conveyor WHERE list_id = CAST(:list_id AS bigint)),
+      bk AS (SELECT COALESCE((SELECT bucket FROM cv), 'dify-enriched') AS bucket),
+      wp AS (
+        SELECT DISTINCT ON (lm.contact_id) lm.contact_id, ct.company_id
+        FROM public.list_members lm JOIN public.contacts ct ON ct.id = lm.contact_id
+        WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = (SELECT bucket FROM bk)
+          AND NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+        ORDER BY lm.contact_id
+      ),
+      wc AS (
+        SELECT DISTINCT wp.company_id FROM wp JOIN public.companies co ON co.id = wp.company_id
+        WHERE co.domain IS NOT NULL AND btrim(co.domain) <> ''
+      ),
+      ec AS (SELECT e.* FROM public.enrich_companies e JOIN wc ON wc.company_id = e.company_id
+             WHERE e.list_id = CAST(:list_id AS bigint)),
+      fit AS (SELECT * FROM ec WHERE scrape_status = 'OK' AND icp_status = 'OK' AND icp_fit = true),
+      ep AS (SELECT p.* FROM public.enrich_people p WHERE p.list_id = CAST(:list_id AS bigint)),
+      fitp AS (SELECT wp.contact_id, p.email_status, p.final_status, p.email_cost_usd
+               FROM wp JOIN fit ON fit.company_id = wp.company_id
+               LEFT JOIN ep p ON p.contact_id = wp.contact_id),
+      fin AS (SELECT wp.contact_id, p.final_status FROM wp LEFT JOIN ep p ON p.contact_id = wp.contact_id),
+      s4c AS (SELECT * FROM fit WHERE EXISTS (SELECT 1 FROM ep WHERE ep.company_id = fit.company_id AND ep.email_status = 'OK')),
+      sp AS (SELECT
+        (SELECT COALESCE(sum(email_cost_usd), 0) FROM ep) AS email_spend,
+        (SELECT COALESCE(sum(pers_cost_usd), 0) FROM ec) AS pers_spend,
+        (SELECT COALESCE(sum(scrape_cost_usd), 0) FROM ec) AS scrape_spend,
+        (SELECT COALESCE(sum(icp_cost_usd), 0) FROM ec) AS icp_spend)
+      SELECT CAST(json_build_object(
+        'list_id', CAST(:list_id AS bigint),
+        'enabled', (SELECT enabled FROM cv),
+        'stop_reason', (SELECT stop_reason FROM cv),
+        'started_at', (SELECT started_at FROM cv),
+        'stopped_at', (SELECT stopped_at FROM cv),
+        'idle_ticks', (SELECT json_build_object('s1', idle_s1, 's2', idle_s2, 's3', idle_s3, 's4', idle_s4, 's5', idle_s5, 'needed', idle_checks) FROM cv),
+        's1_scrape', json_build_object(
+          'total', (SELECT count(*) FROM wc),
+          'pending', (SELECT count(*) FROM wc) - (SELECT count(*) FROM ec WHERE scrape_status IS NOT NULL),
+          'ok', (SELECT count(*) FROM ec WHERE scrape_status = 'OK'),
+          'stopped', (SELECT count(*) FROM ec WHERE scrape_status = 'STOPPED'),
+          'error', (SELECT count(*) FROM ec WHERE scrape_status = 'ERROR'),
+          'retrying', (SELECT count(*) FROM ec WHERE scrape_status IS NULL AND scrape_retries > 0)),
+        's2_icp', json_build_object(
+          'total', (SELECT count(*) FROM ec WHERE scrape_status = 'OK' OR icp_status IS NOT NULL),
+          'pending', (SELECT count(*) FROM ec WHERE scrape_status = 'OK' AND icp_status IS NULL),
+          'ok', (SELECT count(*) FROM ec WHERE icp_status = 'OK'),
+          'fit', (SELECT count(*) FROM fit),
+          'not_fit', (SELECT count(*) FROM ec WHERE icp_status = 'OK' AND icp_fit = false),
+          'error', (SELECT count(*) FROM ec WHERE icp_status = 'ERROR'),
+          'retrying', (SELECT count(*) FROM ec WHERE scrape_status = 'OK' AND icp_status IS NULL AND icp_retries > 0)),
+        's3_email', json_build_object(
+          'total', (SELECT count(*) FROM fitp),
+          'pending', (SELECT count(*) FROM fitp WHERE email_status IS NULL),
+          'ok', (SELECT count(*) FROM fitp WHERE email_status = 'OK'),
+          'stopped', (SELECT count(*) FROM fitp WHERE email_status = 'STOPPED'),
+          'error', (SELECT count(*) FROM fitp WHERE email_status = 'ERROR')),
+        's4_personalize', json_build_object(
+          'total', (SELECT count(*) FROM s4c),
+          'pending', (SELECT count(*) FROM s4c WHERE pers_status IS NULL),
+          'ok', (SELECT count(*) FROM s4c WHERE pers_status = 'OK'),
+          'error', (SELECT count(*) FROM s4c WHERE pers_status = 'ERROR')),
+        's5_final', json_build_object(
+          'total', (SELECT count(*) FROM fin),
+          'pending', (SELECT count(*) FROM fin WHERE final_status IS NULL),
+          'ready', (SELECT count(*) FROM fin WHERE final_status = 'READY'),
+          'stopped', (SELECT count(*) FROM fin WHERE final_status = 'STOPPED')),
+        'spend_usd', json_build_object(
+          'email', round((SELECT email_spend FROM sp), 4),
+          'email_cap', (SELECT email_cap_usd FROM cv),
+          'email_left', GREATEST((SELECT email_cap_usd FROM cv) - (SELECT email_spend FROM sp), 0),
+          'personalize', round((SELECT pers_spend FROM sp), 4),
+          'personalize_cap', (SELECT personalize_cap_usd FROM cv),
+          'personalize_left', GREATEST((SELECT personalize_cap_usd FROM cv) - (SELECT pers_spend FROM sp), 0),
+          'scrape_and_icp_not_capped', round((SELECT scrape_spend + icp_spend FROM sp), 4)),
+        'ready_people', (SELECT count(*) FROM fin WHERE final_status = 'READY')
+      ) AS text) AS status_json
+
+  - id: log_status
+    type: io.kestra.plugin.core.log.Log
+    message: "Conveyor status list {{ inputs.list_id }}: {{ outputs.status.row.status_json }}"
+
+outputs:
+  - id: status_json
+    type: JSON
+    value: "{{ outputs.status.row.status_json }}"

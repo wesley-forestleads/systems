@@ -107,7 +107,7 @@ tasks:
       - id: run_s1_batch
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.leadgen
-        flowId: s1_scrape_companies
+        flowId: s1_scrape_fast
         wait: true
         transmitFailed: false
         allowFailure: true

@@ -2,7 +2,7 @@ id: s1_run_all
 namespace: forestleads.leadgen
 
 description: |
-  Runs Stage 1 (s1_scrape_companies) batch after batch, one at a time, until the list is done.
+  Runs Stage 1 (s1_scrape_fast: plain fetch first, treg fallback) batch after batch, one at a time, until the list is done.
   Each batch scrapes up to batch_size companies and saves every company as it finishes,
   so stopping this flow loses nothing: start it again and it carries on with what is left.
   A batch that finds no companies left finishes in a few seconds and costs nothing.
@@ -52,7 +52,7 @@ tasks:
       - id: run_one_batch
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.leadgen
-        flowId: s1_scrape_companies
+        flowId: s1_scrape_fast
         wait: true
         transmitFailed: false
         allowFailure: true

@@ -1,0 +1,497 @@
+id: s1_scrape_fast
+namespace: forestleads.leadgen
+
+description: |
+  Stage 1, fast version: plain fetch first, treg fallback.
+  Picks the next batch of companies exactly like s1_scrape_companies, then
+  1. reads every site of the batch with plain HTTP requests in one Python task (namespace file scripts/plain_fetch.py,
+     16 sites at a time by default, no cost),
+  2. saves OK sites (scrape_method = plain, cost 0) and DEAD sites (no DNS record, parked / coming-soon page:
+     scrape_status STOPPED, no treg call),
+  3. sends only the FALLBACK sites (blocked, server error, no response, under 1,500 characters) to the
+     forestleads.tools.scrape_site subflow (treg), saved with scrape_method = treg, exactly as s1_scrape_companies does,
+  4. logs a summary (counts by method and status, cost, time).
+  Page text moves between tasks as a file in internal storage (CSV loaded with COPY into public.enrich_scrape_stage),
+  never as an inline output, so nothing nears Kestra's 1 MB message limit.
+  test_mode = true writes to public.enrich_scrape_test instead of public.enrich_companies (list rows stay untouched);
+  use the domains input to limit the pick to given domains.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s1
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to enrich (list_members.list_id).
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Only people in this bucket of the list.
+
+  - id: batch_size
+    type: INT
+    defaults: 500
+    description: Maximum number of companies in this run.
+
+  - id: concurrency
+    type: INT
+    defaults: 16
+    description: Sites read at the same time, both by the plain fetch and by the treg fallback loop.
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, companies whose saved scrape_status is ERROR are picked again (STOPPED rows stay as they are).
+
+  - id: test_mode
+    type: BOOL
+    defaults: false
+    description: When true, results go to public.enrich_scrape_test instead of public.enrich_companies, and the staging rows are kept for inspection.
+
+  - id: domains
+    type: STRING
+    defaults: ""
+    description: Optional comma-separated list of domains. When not empty, only companies with these domains are picked (for tests).
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  # Table names are put into the SQL text from these flow variables (never from user input).
+  results_table: public.enrich_companies
+  test_table: public.enrich_scrape_test
+  stage_table: public.enrich_scrape_stage
+  target: "{{ inputs.test_mode ? vars.test_table : vars.results_table }}"
+
+tasks:
+  - id: mark_batch_start
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - started
+    script: |
+      (function() {
+      return {started: new Date().toISOString()};
+      })
+
+  # Step 1. Pick the next batch (same rules as s1_scrape_companies, plus the optional domains filter).
+  - id: pick_companies
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      batch_size: "{{ inputs.batch_size }}"
+      retry_errors: "{{ inputs.retry_errors }}"
+      exclude_list_id: "{{ vars.exclude_list_id }}"
+      domains: "{{ inputs.domains ?? '' }}"
+    sql: |
+      WITH base AS (
+        SELECT co.id AS company_id, co.domain, co.name AS company, min(lm.contact_id) AS first_contact_id
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+          AND lm.bucket = :bucket
+          AND co.domain IS NOT NULL
+          AND btrim(co.domain) <> ''
+          AND (btrim(:domains) = ''
+               OR lower(btrim(co.domain)) = ANY (string_to_array(lower(regexp_replace(:domains, '\s+', '', 'g')), ',')))
+          AND NOT EXISTS (
+            SELECT 1 FROM public.list_members x
+            WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
+          )
+        GROUP BY co.id, co.domain, co.name
+      )
+      SELECT b.company_id, lower(btrim(b.domain)) AS domain, b.company, b.first_contact_id
+      FROM base b
+      LEFT JOIN {{ render(vars.target) }} e
+        ON e.list_id = CAST(:list_id AS bigint) AND e.company_id = b.company_id
+      WHERE e.company_id IS NULL
+         OR (CAST(:retry_errors AS boolean) AND e.scrape_status = 'ERROR')
+         OR (e.scrape_status IS NULL AND e.scrape_retries > 0)  -- conveyor auto-retry (requeued once)
+      ORDER BY b.first_contact_id, b.company_id
+      LIMIT CAST(:batch_size AS integer)
+
+  # Step 2. Read the whole batch with plain HTTP requests. Writes stage.csv (one row per site, with text) to internal
+  # storage and returns only counts and the small FALLBACK list as outputs.
+  - id: plain_fetch
+    type: io.kestra.plugin.scripts.python.Commands
+    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    timeout: PT45M
+    containerImage: python:3.13-slim
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+    namespaceFiles:
+      enabled: true
+      include:
+        - scripts/plain_fetch.py
+    inputFiles:
+      companies.json: "{{ outputs.pick_companies.rows | toJson }}"
+    outputFiles:
+      - stage.csv
+      - plain_results.jsonl
+    beforeCommands:
+      - pip install --quiet --disable-pip-version-check --root-user-action=ignore requests beautifulsoup4 lxml charset-normalizer
+    commands:
+      - >-
+        python scripts/plain_fetch.py --input companies.json
+        --workers {{ inputs.concurrency }} --batch-id {{ execution.id }} --list-id {{ inputs.list_id }}
+        --out-csv stage.csv --out-jsonl plain_results.jsonl
+
+  # Step 3. Load the plain results into the staging table (COPY, one round trip for the whole batch).
+  - id: load_stage
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    from: "{{ outputs.plain_fetch.outputFiles['stage.csv'] }}"
+    table: "{{ vars.stage_table }}"
+    format: CSV
+    header: true
+    columns:
+      - batch_id
+      - list_id
+      - company_id
+      - domain
+      - company
+      - outcome
+      - scrape_status
+      - scrape_error
+      - reason
+      - site_text
+      - pages
+      - page_count
+      - chars
+      - site_map_asked
+      - site_map_url_count
+      - seconds
+      - started_at
+      - finished_at
+
+  # Step 4. Save the OK and DEAD sites into the results table (scrape_method = plain, cost 0).
+  - id: save_plain_rows
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+    sql: |
+      INSERT INTO {{ render(vars.target) }} (
+        list_id, company_id, domain, company, scrape_status, scrape_error, site_text, pages, page_count,
+        scrape_cost_usd, jev_asked, jev_picks, site_map_asked, site_map_url_count,
+        scrape_batch_id, scrape_execution_id, scrape_started_at, scrape_finished_at, scrape_seconds, updated_at,
+        scrape_method
+      )
+      SELECT s.list_id, s.company_id, lower(s.domain), NULLIF(s.company, ''), s.scrape_status, NULLIF(s.scrape_error, ''),
+             NULLIF(s.site_text, ''), CAST(NULLIF(s.pages, '') AS jsonb), s.page_count,
+             0, NULL, NULL, s.site_map_asked, s.site_map_url_count,
+             s.batch_id, NULL, s.started_at, s.finished_at, s.seconds, now(),
+             'plain'
+      FROM {{ vars.stage_table }} s
+      WHERE s.batch_id = :batch_id AND s.outcome IN ('OK', 'DEAD')
+      ON CONFLICT (list_id, company_id) DO UPDATE SET
+        domain = EXCLUDED.domain,
+        company = EXCLUDED.company,
+        scrape_status = EXCLUDED.scrape_status,
+        scrape_error = EXCLUDED.scrape_error,
+        site_text = EXCLUDED.site_text,
+        pages = EXCLUDED.pages,
+        page_count = EXCLUDED.page_count,
+        scrape_cost_usd = EXCLUDED.scrape_cost_usd,
+        jev_asked = EXCLUDED.jev_asked,
+        jev_picks = EXCLUDED.jev_picks,
+        site_map_asked = EXCLUDED.site_map_asked,
+        site_map_url_count = EXCLUDED.site_map_url_count,
+        scrape_batch_id = EXCLUDED.scrape_batch_id,
+        scrape_execution_id = EXCLUDED.scrape_execution_id,
+        scrape_started_at = EXCLUDED.scrape_started_at,
+        scrape_finished_at = EXCLUDED.scrape_finished_at,
+        scrape_seconds = EXCLUDED.scrape_seconds,
+        scrape_method = EXCLUDED.scrape_method,
+        updated_at = now()
+
+  # Step 5. FALLBACK sites only: read each one with the treg scrape_site subflow and save its row straight away
+  # (same steps as s1_scrape_companies; scrape_seconds = plain attempt + treg time).
+  - id: treg_fallback
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ (outputs.plain_fetch.vars.fallback_count ?? 0) > 0 }}"
+    values: "{{ outputs.plain_fetch.vars.fallback | toJson }}"
+    concurrencyLimit: "{{ inputs.concurrency }}"
+    transmitFailed: false
+    tasks:
+      - id: mark_start
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - started
+        script: |
+          (function() {
+          return {started: new Date().toISOString()};
+          })
+
+      - id: run_scrape
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.tools
+        flowId: scrape_site
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          domain: "{{ fromJson(item.value).domain }}"
+
+      - id: build_row
+        type: io.kestra.plugin.graalvm.js.Eval
+        outputs:
+          - company_id
+          - domain
+          - company
+          - status
+          - error
+          - site_text
+          - pages_json
+          - page_count
+          - cost_usd
+          - jev_asked
+          - jev_picks
+          - site_map_asked
+          - site_map_url_count
+          - execution_id
+          - started
+          - finished
+          - seconds
+        script: |
+          (function() {
+          var COMPANY_ID = {{ fromJson(item.value).company_id | toJson }};
+          var DOMAIN = {{ fromJson(item.value).domain | toJson }};
+          var COMPANY = {{ (fromJson(item.value).company ?? null) | toJson }};
+          var PLAIN_SECONDS = Number({{ (fromJson(item.value).plain_seconds ?? 0) | toJson }}) || 0;
+          var STATE = {{ (outputs.run_scrape.state ?? null) | toJson }};
+          var EXEC = {{ (outputs.run_scrape.executionId ?? null) | toJson }};
+          var OK = {{ (outputs.run_scrape.outputs.ok ?? null) | toJson }};
+          var MD = {{ (outputs.run_scrape.outputs.markdown ?? null) | toJson }};
+          var PAGES = {{ (outputs.run_scrape.outputs.pages ?? null) | toJson }};
+          var COST = {{ (outputs.run_scrape.outputs.cost_usd ?? null) | toJson }};
+          var ERR = {{ (outputs.run_scrape.outputs.error ?? null) | toJson }};
+          var JEV_ASKED = {{ (outputs.run_scrape.outputs.jev_asked ?? null) | toJson }};
+          var JEV_PICKS = {{ (outputs.run_scrape.outputs.jev_picks ?? null) | toJson }};
+          var SM_ASKED = {{ (outputs.run_scrape.outputs.site_map_asked ?? null) | toJson }};
+          var SM_COUNT = {{ (outputs.run_scrape.outputs.site_map_url_count ?? null) | toJson }};
+          var STARTED = {{ outputs.mark_start.outputs.started | toJson }};
+
+          function str(v) { return (v === null || v === undefined) ? '' : String(v); }
+          function clean(v) { return str(v).replace(/\u0000/g, ''); }
+          function okValue(v) {
+            if (v === true || v === 'true') return true;
+            if (v === false || v === 'false') return false;
+            return null;
+          }
+
+          var okFlag = okValue(OK);
+          var stateBad = (STATE !== null) && ['SUCCESS', 'WARNING'].indexOf(String(STATE)) < 0;
+          var status, error;
+          if (stateBad || okFlag === null) {
+            status = 'ERROR';
+            error = 'scrape_site subflow ended ' + (STATE === null ? 'without a state' : STATE) +
+                    (okFlag === null ? ' and returned no outputs' : '') +
+                    (EXEC ? ' (execution ' + EXEC + ')' : '');
+          } else if (okFlag === true) {
+            status = 'OK';
+            error = '';
+          } else {
+            status = 'STOPPED';
+            error = clean(ERR) || 'site could not be read (no error text)';
+          }
+
+          var pages = (Array.isArray(PAGES)) ? PAGES : null;
+          var finished = new Date();
+          var seconds = (finished.getTime() - new Date(STARTED).getTime()) / 1000 + PLAIN_SECONDS;
+
+          return {
+            company_id: String(COMPANY_ID),
+            domain: String(DOMAIN),
+            company: clean(COMPANY),
+            status: status,
+            error: error.slice(0, 2000),
+            site_text: clean(MD),
+            pages_json: pages === null ? '' : clean(JSON.stringify(pages)),
+            page_count: pages === null ? '' : String(pages.length),
+            cost_usd: (COST === null || isNaN(Number(COST))) ? '' : Number(COST).toFixed(6),
+            jev_asked: str(okValue(JEV_ASKED)),
+            jev_picks: (JEV_PICKS === null || isNaN(Number(JEV_PICKS))) ? '' : String(Math.trunc(Number(JEV_PICKS))),
+            site_map_asked: str(okValue(SM_ASKED)),
+            site_map_url_count: (SM_COUNT === null || isNaN(Number(SM_COUNT))) ? '' : String(Math.trunc(Number(SM_COUNT))),
+            execution_id: str(EXEC),
+            started: String(STARTED),
+            finished: finished.toISOString(),
+            seconds: seconds.toFixed(3)
+          };
+          })
+
+      - id: save_row
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ inputs.list_id }}"
+          batch_id: "{{ execution.id }}"
+          company_id: "{{ outputs.build_row.outputs.company_id }}"
+          domain: "{{ outputs.build_row.outputs.domain }}"
+          company: "{{ outputs.build_row.outputs.company }}"
+          status: "{{ outputs.build_row.outputs.status }}"
+          error: "{{ outputs.build_row.outputs.error }}"
+          site_text: "{{ outputs.build_row.outputs.site_text }}"
+          pages: "{{ outputs.build_row.outputs.pages_json }}"
+          page_count: "{{ outputs.build_row.outputs.page_count }}"
+          cost_usd: "{{ outputs.build_row.outputs.cost_usd }}"
+          jev_asked: "{{ outputs.build_row.outputs.jev_asked }}"
+          jev_picks: "{{ outputs.build_row.outputs.jev_picks }}"
+          site_map_asked: "{{ outputs.build_row.outputs.site_map_asked }}"
+          site_map_url_count: "{{ outputs.build_row.outputs.site_map_url_count }}"
+          execution_id: "{{ outputs.build_row.outputs.execution_id }}"
+          started: "{{ outputs.build_row.outputs.started }}"
+          finished: "{{ outputs.build_row.outputs.finished }}"
+          seconds: "{{ outputs.build_row.outputs.seconds }}"
+        sql: |
+          INSERT INTO {{ render(vars.target) }} (
+            list_id, company_id, domain, company, scrape_status, scrape_error, site_text, pages, page_count,
+            scrape_cost_usd, jev_asked, jev_picks, site_map_asked, site_map_url_count,
+            scrape_batch_id, scrape_execution_id, scrape_started_at, scrape_finished_at, scrape_seconds, updated_at,
+            scrape_method
+          ) VALUES (
+            CAST(:list_id AS bigint),
+            CAST(:company_id AS bigint),
+            lower(:domain),
+            NULLIF(:company, ''),
+            :status,
+            NULLIF(:error, ''),
+            NULLIF(:site_text, ''),
+            CAST(NULLIF(:pages, '') AS jsonb),
+            CAST(NULLIF(:page_count, '') AS integer),
+            CAST(NULLIF(:cost_usd, '') AS numeric),
+            CAST(NULLIF(:jev_asked, '') AS boolean),
+            CAST(NULLIF(:jev_picks, '') AS integer),
+            CAST(NULLIF(:site_map_asked, '') AS boolean),
+            CAST(NULLIF(:site_map_url_count, '') AS integer),
+            :batch_id,
+            NULLIF(:execution_id, ''),
+            CAST(:started AS timestamptz),
+            CAST(:finished AS timestamptz),
+            CAST(:seconds AS numeric),
+            now(),
+            'treg'
+          )
+          ON CONFLICT (list_id, company_id) DO UPDATE SET
+            domain = EXCLUDED.domain,
+            company = EXCLUDED.company,
+            scrape_status = EXCLUDED.scrape_status,
+            scrape_error = EXCLUDED.scrape_error,
+            site_text = EXCLUDED.site_text,
+            pages = EXCLUDED.pages,
+            page_count = EXCLUDED.page_count,
+            scrape_cost_usd = EXCLUDED.scrape_cost_usd,
+            jev_asked = EXCLUDED.jev_asked,
+            jev_picks = EXCLUDED.jev_picks,
+            site_map_asked = EXCLUDED.site_map_asked,
+            site_map_url_count = EXCLUDED.site_map_url_count,
+            scrape_batch_id = EXCLUDED.scrape_batch_id,
+            scrape_execution_id = EXCLUDED.scrape_execution_id,
+            scrape_started_at = EXCLUDED.scrape_started_at,
+            scrape_finished_at = EXCLUDED.scrape_finished_at,
+            scrape_seconds = EXCLUDED.scrape_seconds,
+            scrape_method = EXCLUDED.scrape_method,
+            updated_at = now()
+
+  # Step 6. Drop this batch's staging rows (kept in test mode for inspection).
+  - id: clear_stage
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ outputs.pick_companies.size > 0 and not inputs.test_mode }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+    sql: DELETE FROM {{ vars.stage_table }} WHERE batch_id = :batch_id
+
+  # Step 7. Summary from the saved rows.
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_id: "{{ execution.id }}"
+      started: "{{ outputs.mark_batch_start.outputs.started }}"
+    sql: |
+      SELECT
+        count(*) FILTER (WHERE scrape_method = 'plain' AND scrape_status = 'OK') AS plain_ok,
+        count(*) FILTER (WHERE scrape_method = 'plain' AND scrape_status = 'STOPPED') AS plain_dead,
+        count(*) FILTER (WHERE scrape_method = 'treg' AND scrape_status = 'OK') AS treg_ok,
+        count(*) FILTER (WHERE scrape_method = 'treg' AND scrape_status = 'STOPPED') AS treg_stopped,
+        count(*) FILTER (WHERE scrape_status = 'ERROR') AS error_count,
+        count(*) FILTER (WHERE scrape_status = 'OK') AS ok_count,
+        count(*) FILTER (WHERE scrape_status = 'STOPPED') AS stopped_count,
+        CAST(COALESCE(sum(scrape_cost_usd), 0) AS double precision) AS cost_usd,
+        CAST(COALESCE(avg(scrape_seconds), 0) AS double precision) AS avg_seconds,
+        CAST(COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY scrape_seconds), 0) AS double precision) AS median_seconds,
+        CAST(extract(epoch FROM now() - CAST(:started AS timestamptz)) AS double precision) AS wall_seconds
+      FROM {{ render(vars.target) }}
+      WHERE list_id = CAST(:list_id AS bigint) AND scrape_batch_id = :batch_id
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      Batch {{ execution.id }} ({{ render(vars.target) }}): picked {{ outputs.pick_companies.size }};
+      plain OK {{ outputs.summarize.row.plain_ok }}, plain DEAD (STOPPED) {{ outputs.summarize.row.plain_dead }},
+      sent to treg {{ outputs.plain_fetch.vars.fallback_count ?? 0 }} (treg OK {{ outputs.summarize.row.treg_ok }},
+      treg STOPPED {{ outputs.summarize.row.treg_stopped }}), ERROR {{ outputs.summarize.row.error_count }};
+      cost USD {{ outputs.summarize.row.cost_usd }}; plain step wall {{ outputs.plain_fetch.vars.wall_seconds ?? 0 }} s;
+      batch wall {{ outputs.summarize.row.wall_seconds }} s; per-site seconds avg {{ outputs.summarize.row.avg_seconds }},
+      median {{ outputs.summarize.row.median_seconds }}.
+
+outputs:
+  - id: picked
+    type: INT
+    value: "{{ outputs.pick_companies.size }}"
+
+  - id: ok_count
+    type: INT
+    value: "{{ outputs.summarize.row.ok_count }}"
+
+  - id: stopped_count
+    type: INT
+    value: "{{ outputs.summarize.row.stopped_count }}"
+
+  - id: error_count
+    type: INT
+    value: "{{ outputs.summarize.row.error_count }}"
+
+  - id: plain_ok
+    type: INT
+    value: "{{ outputs.summarize.row.plain_ok }}"
+
+  - id: fallback_count
+    type: INT
+    value: "{{ outputs.plain_fetch.vars.fallback_count ?? 0 }}"
+
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.summarize.row.cost_usd }}"
+
+  - id: wall_seconds
+    type: FLOAT
+    value: "{{ outputs.summarize.row.wall_seconds }}"

@@ -1,0 +1,128 @@
+id: conveyor_s5
+namespace: forestleads.leadgen
+
+description: |
+  Conveyor tick for stage s5 (finalize people, and switch finished lists off). Runs every 2 minutes. Reads the lists with enabled = true from
+  public.enrich_conveyor and, for each one, runs forestleads.leadgen.s5_finalize_people (SQL only), then switches the list off when it is done.
+  One tick at a time (a tick that starts while the last one is still running is cancelled). With no enabled list it
+  is a single cheap query. Turn lists on and off with forestleads.leadgen.conveyor_control; see conveyor_status.
+  Auto-off: when s1 to s5 have each had nothing to do for idle_checks (3) ticks in a row, and no ERROR row is still waiting for its one retry,
+  the list gets enabled = false, stopped_at and stop_reason 'done' (plus any cap reason). s5 only finalizes people whose company and email stages are settled.
+
+concurrency:
+  behavior: CANCEL
+  limit: 1
+
+labels:
+  stage: s5
+  pipeline: conveyor
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  bouncer_usd_per_call: "0.008"
+  trykitt_usd_per_find: "0.005"
+  assumed_find_rate: "0.18"
+  pers_usd_per_company: "0.006"
+
+triggers:
+  - id: every_2_minutes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/2 * * * *"
+
+tasks:
+  - id: lists
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT list_id, bucket, s1_batch, s2_batch, s3_batch, s4_batch, s1_conc, s2_conc, s3_conc, s4_conc,
+             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd
+      FROM public.enrich_conveyor
+      WHERE enabled
+      ORDER BY list_id
+
+  - id: per_list
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ (outputs.lists.size ?? 0) > 0 }}"
+    values: "{{ outputs.lists.rows | toJson }}"
+    concurrencyLimit: 1
+    transmitFailed: false
+    tasks:
+      - id: before
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+        sql: |
+          SELECT count(*) AS finalized FROM public.enrich_people
+          WHERE list_id = CAST(:list_id AS bigint) AND final_status IS NOT NULL
+      - id: run_stage
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s5_finalize_people
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          bucket: "{{ fromJson(item.value).bucket }}"
+
+      - id: after
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+        sql: |
+          SELECT count(*) AS finalized FROM public.enrich_people
+          WHERE list_id = CAST(:list_id AS bigint) AND final_status IS NOT NULL
+      - id: note_idle
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          before: "{{ outputs.before.row.finalized }}"
+          after: "{{ outputs.after.row.finalized }}"
+        sql: |
+          UPDATE public.enrich_conveyor SET
+            idle_s5 = CASE WHEN CAST(:before AS integer) = CAST(:after AS integer) THEN idle_s5 + 1 ELSE 0 END,
+            updated_at = now()
+          WHERE list_id = CAST(:list_id AS bigint)
+      - id: auto_off
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+        sql: |
+          WITH u AS (
+            UPDATE public.enrich_conveyor c SET
+              enabled = false, stopped_at = now(),
+              stop_reason = CASE WHEN c.stop_reason IS NULL THEN 'done' ELSE 'done (' || c.stop_reason || ')' END,
+              updated_at = now()
+            WHERE c.list_id = CAST(:list_id AS bigint) AND c.enabled
+              AND c.idle_s1 >= c.idle_checks AND c.idle_s2 >= c.idle_checks AND c.idle_s3 >= c.idle_checks
+              AND c.idle_s4 >= c.idle_checks AND c.idle_s5 >= c.idle_checks
+              AND NOT EXISTS (SELECT 1 FROM public.enrich_companies e WHERE e.list_id = c.list_id
+                              AND ((e.scrape_status = 'ERROR' AND e.scrape_retries = 0)
+                                OR (e.icp_status = 'ERROR' AND e.icp_retries = 0)
+                                OR (e.pers_status = 'ERROR' AND e.pers_retries = 0)))
+              AND NOT EXISTS (SELECT 1 FROM public.enrich_people p WHERE p.list_id = c.list_id
+                              AND p.email_status = 'ERROR' AND p.email_retries = 0)
+            RETURNING 1)
+          SELECT count(*) AS switched_off FROM u
+      - id: log_tick
+        type: io.kestra.plugin.core.log.Log
+        message: "list {{ fromJson(item.value).list_id }}: finalized {{ outputs.before.row.finalized }} -> {{ outputs.after.row.finalized }}; switched off: {{ outputs.auto_off.row.switched_off }}"

@@ -1,0 +1,107 @@
+id: conveyor_s2
+namespace: forestleads.leadgen
+
+description: |
+  Conveyor tick for stage s2 (ICP fit check). Runs every 2 minutes. Reads the lists with enabled = true from
+  public.enrich_conveyor and, for each one, runs one batch of forestleads.leadgen.s2_icp_companies.
+  One tick at a time (a tick that starts while the last one is still running is cancelled). With no enabled list it
+  is a single cheap query. Turn lists on and off with forestleads.leadgen.conveyor_control; see conveyor_status.
+
+concurrency:
+  behavior: CANCEL
+  limit: 1
+
+labels:
+  stage: s2
+  pipeline: conveyor
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  bouncer_usd_per_call: "0.008"
+  trykitt_usd_per_find: "0.005"
+  assumed_find_rate: "0.18"
+  pers_usd_per_company: "0.006"
+
+triggers:
+  - id: every_2_minutes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/2 * * * *"
+
+tasks:
+  - id: lists
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT list_id, bucket, s1_batch, s2_batch, s3_batch, s4_batch, s1_conc, s2_conc, s3_conc, s4_conc,
+             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd
+      FROM public.enrich_conveyor
+      WHERE enabled
+      ORDER BY list_id
+
+  - id: per_list
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ (outputs.lists.size ?? 0) > 0 }}"
+    values: "{{ outputs.lists.rows | toJson }}"
+    concurrencyLimit: 1
+    transmitFailed: false
+    tasks:
+      - id: requeue
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+        sql: |
+          WITH u AS (
+            UPDATE public.enrich_companies SET icp_status = NULL, icp_retries = icp_retries + 1, updated_at = now()
+            WHERE list_id = CAST(:list_id AS bigint) AND icp_status = 'ERROR' AND icp_retries = 0
+              AND COALESCE(icp_finished_at, updated_at) < now() - interval '10 minutes' AND scrape_status = 'OK'
+            RETURNING 1)
+          SELECT count(*) AS requeued FROM u
+      - id: size
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          batch: "{{ fromJson(item.value).s2_batch }}"
+        sql: |
+          SELECT count(*) AS allowed, false AS cap_hit, CAST(NULL AS numeric) AS remaining FROM (
+            SELECT company_id FROM public.enrich_companies
+            WHERE list_id = CAST(:list_id AS bigint) AND scrape_status = 'OK' AND icp_status IS NULL
+            LIMIT CAST(:batch AS integer)
+          ) z
+      - id: run_stage
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s2_icp_companies
+        runIf: "{{ (outputs.size.row.allowed ?? 0) > 0 }}"
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          batch_size: "{{ outputs.size.row.allowed }}"
+          concurrency: "{{ fromJson(item.value).s2_conc }}"
+
+      - id: note_idle
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          allowed: "{{ outputs.size.row.allowed }}"
+        sql: |
+          UPDATE public.enrich_conveyor SET
+            idle_s2 = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s2 + 1 ELSE 0 END,
+            updated_at = now()
+          WHERE list_id = CAST(:list_id AS bigint)

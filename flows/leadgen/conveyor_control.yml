@@ -1,0 +1,92 @@
+id: conveyor_control
+namespace: forestleads.leadgen
+
+description: |
+  Turn conveyor mode on or off for one list (it writes the row in public.enrich_conveyor).
+  on  = enabled true, counters and stop_reason cleared, caps set. From the next 2-minute tick, forestleads.leadgen.conveyor_s1 .. conveyor_s5
+        pick up the list. Needs the list to exist. The email and personalize caps are the most the list may spend on stage 3 and stage 4
+        (0 means that stage never runs). Batch sizes and concurrency keep their values (defaults 48/24/24/18 and 16/8/8/6) and can be changed in the table.
+  off = enabled false and stop_reason 'switched off by hand'. A batch already running finishes.
+  There is no alert: look at forestleads.leadgen.conveyor_status.
+
+labels:
+  pipeline: conveyor
+
+inputs:
+  - id: list_id
+    type: INT
+  - id: action
+    type: SELECT
+    values: ["on", "off"]
+    defaults: "on"
+  - id: email_cap_usd
+    type: FLOAT
+    defaults: 5
+    description: Most to spend on stage 3 (emails) for this list. Used when action is on.
+  - id: personalize_cap_usd
+    type: FLOAT
+    defaults: 2
+    description: Most to spend on stage 4 (personalization) for this list. Used when action is on.
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Only people in this bucket of the list (used when action is on).
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+
+tasks:
+  - id: switch_on
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ inputs.action == 'on' }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      email_cap: "{{ inputs.email_cap_usd }}"
+      pers_cap: "{{ inputs.personalize_cap_usd }}"
+      bucket: "{{ inputs.bucket }}"
+    sql: |
+      INSERT INTO public.enrich_conveyor (list_id, enabled, bucket, email_cap_usd, personalize_cap_usd, started_at)
+      SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric), now()
+      FROM public.lists l WHERE l.id = CAST(:list_id AS bigint)
+      ON CONFLICT (list_id) DO UPDATE SET
+        enabled = true, bucket = EXCLUDED.bucket,
+        email_cap_usd = EXCLUDED.email_cap_usd, personalize_cap_usd = EXCLUDED.personalize_cap_usd,
+        started_at = now(), stopped_at = NULL, stop_reason = NULL,
+        idle_s1 = 0, idle_s2 = 0, idle_s3 = 0, idle_s4 = 0, idle_s5 = 0, updated_at = now()
+
+  - id: switch_off
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ inputs.action == 'off' }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+    sql: |
+      UPDATE public.enrich_conveyor SET enabled = false, stopped_at = now(), stop_reason = 'switched off by hand', updated_at = now()
+      WHERE list_id = CAST(:list_id AS bigint) AND enabled
+
+  - id: result
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+    sql: |
+      SELECT list_id, enabled, bucket, CAST(email_cap_usd AS text) AS email_cap_usd,
+             CAST(personalize_cap_usd AS text) AS personalize_cap_usd, stop_reason
+      FROM public.enrich_conveyor WHERE list_id = CAST(:list_id AS bigint)
+
+  - id: no_row
+    type: io.kestra.plugin.core.execution.Fail
+    runIf: "{{ outputs.result.row is null or outputs.result.row.list_id is null }}"
+    errorMessage: "List {{ inputs.list_id }} has no conveyor row: it does not exist in public.lists (or was never switched on)."
+
+  - id: log_result
+    type: io.kestra.plugin.core.log.Log
+    message: "Conveyor list {{ inputs.list_id }}: enabled {{ outputs.result.row.enabled }}, bucket {{ outputs.result.row.bucket }}, email cap {{ outputs.result.row.email_cap_usd }}, personalize cap {{ outputs.result.row.personalize_cap_usd }}, stop_reason {{ outputs.result.row.stop_reason ?? 'none' }}."

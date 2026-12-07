@@ -1,0 +1,148 @@
+id: conveyor_s3
+namespace: forestleads.leadgen
+
+description: |
+  Conveyor tick for stage s3 (find and verify emails (paid)). Runs every 2 minutes. Reads the lists with enabled = true from
+  public.enrich_conveyor and, for each one, runs one batch of forestleads.leadgen.s3_email_people, sized so the estimated cost stays inside the list's email cap.
+  One tick at a time (a tick that starts while the last one is still running is cancelled). With no enabled list it
+  is a single cheap query. Turn lists on and off with forestleads.leadgen.conveyor_control; see conveyor_status.
+  Budget: spend so far = sum(email_cost_usd) of the list; remaining = email_cap_usd - spend; the batch holds as many people (in contact_id order)
+  as fit in the remaining amount, using the s3 dry-run estimate (Apollo email on file: 1 Bouncer call; otherwise find rate x (TryKitt + Bouncer)).
+  If not even one person fits, nothing runs and stop_reason gets 'email cap reached' (the other stages go on).
+
+concurrency:
+  behavior: CANCEL
+  limit: 1
+
+labels:
+  stage: s3
+  pipeline: conveyor
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  exclude_list_id: 80
+  bouncer_usd_per_call: "0.008"
+  trykitt_usd_per_find: "0.005"
+  assumed_find_rate: "0.18"
+  pers_usd_per_company: "0.006"
+
+triggers:
+  - id: every_2_minutes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/2 * * * *"
+
+tasks:
+  - id: lists
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT list_id, bucket, s1_batch, s2_batch, s3_batch, s4_batch, s1_conc, s2_conc, s3_conc, s4_conc,
+             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd
+      FROM public.enrich_conveyor
+      WHERE enabled
+      ORDER BY list_id
+
+  - id: per_list
+    type: io.kestra.plugin.core.flow.Loop
+    runIf: "{{ (outputs.lists.size ?? 0) > 0 }}"
+    values: "{{ outputs.lists.rows | toJson }}"
+    concurrencyLimit: 1
+    transmitFailed: false
+    tasks:
+      - id: requeue
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+        sql: |
+          WITH u AS (
+            UPDATE public.enrich_people SET email_status = NULL, email_retries = email_retries + 1, updated_at = now()
+            WHERE list_id = CAST(:list_id AS bigint) AND email_status = 'ERROR' AND email_retries = 0
+              AND COALESCE(email_finished_at, updated_at) < now() - interval '10 minutes'
+            RETURNING 1)
+          SELECT count(*) AS requeued FROM u
+      - id: size
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          bucket: "{{ fromJson(item.value).bucket }}"
+          batch: "{{ fromJson(item.value).s3_batch }}"
+          cap: "{{ fromJson(item.value).email_cap_usd }}"
+          exclude_list_id: "{{ vars.exclude_list_id }}"
+          bouncer: "{{ vars.bouncer_usd_per_call }}"
+          trykitt: "{{ vars.trykitt_usd_per_find }}"
+          rate: "{{ vars.assumed_find_rate }}"
+        sql: |
+          WITH capq AS (
+            SELECT GREATEST(CAST(:cap AS numeric) - COALESCE((SELECT sum(email_cost_usd) FROM public.enrich_people
+                                                                WHERE list_id = CAST(:list_id AS bigint)), 0), 0) AS remaining
+          ), cand AS (
+            SELECT ct.id AS contact_id,
+                   CASE WHEN ae.email IS NOT NULL THEN CAST(:bouncer AS numeric)
+                        ELSE CAST(:rate AS numeric) * (CAST(:trykitt AS numeric) + CAST(:bouncer AS numeric)) END AS est
+            FROM public.list_members lm
+            JOIN public.contacts ct ON ct.id = lm.contact_id
+            JOIN public.enrich_companies ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+            LEFT JOIN LATERAL (
+              SELECT btrim(ce.email) AS email FROM public.contact_emails ce
+              WHERE ce.contact_id = ct.id AND ce.is_primary = true AND ce.kind = 'work'
+                AND ce.email IS NOT NULL AND btrim(ce.email) <> ''
+              ORDER BY ce.id LIMIT 1
+            ) ae ON true
+            LEFT JOIN public.enrich_people ep ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
+            WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = :bucket
+              AND ec.icp_status = 'OK' AND ec.icp_fit = true
+              AND NOT EXISTS (SELECT 1 FROM public.list_members x
+                              WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+              AND (ep.contact_id IS NULL OR (ep.email_status IS NULL AND ep.email_retries > 0))
+            ORDER BY ct.id
+            LIMIT CAST(:batch AS integer)
+          ), cum AS (
+            SELECT est, sum(est) OVER (ORDER BY contact_id) AS running FROM cand
+          )
+          SELECT (SELECT count(*) FROM cum WHERE running <= (SELECT remaining FROM capq)) AS allowed,
+                 ((SELECT count(*) FROM cand) > 0
+                  AND (SELECT count(*) FROM cum WHERE running <= (SELECT remaining FROM capq)) < (SELECT count(*) FROM cand)) AS cap_hit,
+                 (SELECT remaining FROM capq) AS remaining
+      - id: run_stage
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: forestleads.leadgen
+        flowId: s3_email_people
+        runIf: "{{ (outputs.size.row.allowed ?? 0) > 0 }}"
+        wait: true
+        transmitFailed: false
+        allowFailure: true
+        inputs:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          bucket: "{{ fromJson(item.value).bucket }}"
+          batch_size: "{{ outputs.size.row.allowed }}"
+          concurrency: "{{ fromJson(item.value).s3_conc }}"
+
+      - id: note_idle
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        parameters:
+          list_id: "{{ fromJson(item.value).list_id }}"
+          allowed: "{{ outputs.size.row.allowed }}"
+          cap_hit: "{{ outputs.size.row.cap_hit }}"
+        sql: |
+          UPDATE public.enrich_conveyor SET
+            idle_s3 = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s3 + 1 ELSE 0 END,
+              stop_reason = CASE WHEN NOT CAST(:cap_hit AS boolean) THEN stop_reason
+                                 WHEN stop_reason IS NULL THEN 'email cap reached'
+                                 WHEN stop_reason LIKE '%email cap reached%' THEN stop_reason
+                                 ELSE stop_reason || '; email cap reached' END,
+            updated_at = now()
+          WHERE list_id = CAST(:list_id AS bigint)
