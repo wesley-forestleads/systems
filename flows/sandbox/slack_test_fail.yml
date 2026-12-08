@@ -1,7 +1,0 @@
-id: slack_test_fail
-namespace: forestleads.sandbox
-description: Fails on purpose to test system.slack_alert_failed. Manual only. Safe to delete after the test.
-tasks:
-  - id: fail
-    type: io.kestra.plugin.core.execution.Fail
-    errorMessage: "Test failure for the Slack alert (safe to ignore)."
