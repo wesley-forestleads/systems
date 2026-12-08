@@ -1,0 +1,36 @@
+id: slack_alert_failed
+namespace: system
+description: |
+  Posts to Slack (secret SLACK_WEBHOOK_URL, one incoming webhook = one channel) when any flow in forestleads or a
+  child namespace ends FAILED. At most one message per flow every 30 minutes, so a stage that fails on every
+  conveyor tick does not flood the channel (KV key slack_failed_<namespace>_<flow>, 30 minute TTL).
+  Lives in namespace system so an alert failure can never trigger itself.
+
+labels:
+  purpose: alerts
+
+triggers:
+  - id: on_failure
+    type: io.kestra.plugin.core.trigger.Flow
+    dependsOn:
+      - states: [FAILED]
+        when: "{{ flow.namespace | startsWith('forestleads') }}"
+
+variables:
+  kv_key: "slack_failed_{{ trigger.namespace | replace({'.': '_'}) }}_{{ trigger.flowId }}"
+
+tasks:
+  - id: if_not_recent
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ kv(render(vars.kv_key), errorOnMissing=false) is null }}"
+    then:
+      - id: send
+        type: io.kestra.plugin.slack.notifications.SlackExecution
+        url: "{{ secret('SLACK_WEBHOOK_URL') }}"
+        executionId: "{{ trigger.executionId }}"
+        customMessage: ":red_circle: Kestra flow failed: {{ trigger.namespace }}.{{ trigger.flowId }} (more failures of this flow in the next 30 min are not posted)"
+      - id: remember
+        type: io.kestra.plugin.core.kv.Set
+        key: "{{ render(vars.kv_key) }}"
+        value: "{{ trigger.executionId }}"
+        ttl: PT30M
