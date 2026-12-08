@@ -4,6 +4,9 @@ namespace: forestleads.leadgen
 description: |
   Stage 1, fast version: plain fetch first, treg fallback.
   Picks the next batch of companies exactly like s1_scrape_companies, then
+  0. free site builder / social profile hosts (variable free_builder_hosts, same list and rule as
+     forestleads.tools.check_icp_fit) are not fetched at all: scrape_status STOPPED, scrape_method skipped, and the
+     ICP result is written straight away (icp_fit false, gate G1, same reason as check_icp_fit), so s2 skips them,
   1. reads every site of the batch with plain HTTP requests in one Python task (namespace file scripts/plain_fetch.py,
      16 sites at a time by default, no cost),
   2. saves OK sites (scrape_method = plain, cost 0) and DEAD sites (no DNS record, parked / coming-soon page:
@@ -68,6 +71,45 @@ variables:
   test_table: public.enrich_scrape_test
   stage_table: public.enrich_scrape_stage
   target: "{{ inputs.test_mode ? vars.test_table : vars.results_table }}"
+  # Copy of forestleads.tools.check_icp_fit free_builder_hosts (keep the two lists in step). A domain matches when its
+  # host equals an entry or ends with "." + the entry (x.weebly.com matches, weeblydesign.com does not).
+  free_builder_hosts:
+    - weebly.com
+    - wixsite.com
+    - wixstudio.io
+    - wordpress.com
+    - blogspot.com
+    - squarespace.com
+    - webflow.io
+    - carrd.co
+    - godaddysites.com
+    - myportfolio.com
+    - site123.me
+    - jimdofree.com
+    - jimdosite.com
+    - strikingly.com
+    - mystrikingly.com
+    - square.site
+    - business.site
+    - github.io
+    - netlify.app
+    - vercel.app
+    - framer.website
+    - framer.ai
+    - canva.site
+    - notion.site
+    - tilda.ws
+    - ueniweb.com
+    - webnode.page
+    - yolasite.com
+    - cargo.site
+    - behance.net
+    - dribbble.com
+    - linktr.ee
+    - sites.google.com
+    - facebook.com
+    - instagram.com
+    - linkedin.com
 
 tasks:
   - id: mark_batch_start
@@ -121,11 +163,81 @@ tasks:
       ORDER BY b.first_contact_id, b.company_id
       LIMIT CAST(:batch_size AS integer)
 
+  # Step 1b. Split off free site builder / social profile hosts: they are never fetched.
+  - id: split_free_builders
+    type: io.kestra.plugin.graalvm.js.Eval
+    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    outputs:
+      - fetch_json
+      - free_json
+      - fetch_count
+      - free_count
+    script: |
+      (function() {
+      var ROWS = {{ outputs.pick_companies.rows | toJson }};
+      var HOSTS = {{ vars.free_builder_hosts | toJson }};
+      var fetch = [], free = [];
+      for (var i = 0; i < ROWS.length; i++) {
+        var r = ROWS[i];
+        var host = String(r.domain === null || r.domain === undefined ? '' : r.domain).toLowerCase().trim()
+          .replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[\/?#].*$/, '').replace(/^[^@]*@/, '').replace(/:\d*$/, '')
+          .replace(/^www\./, '').replace(/\.+$/, '');
+        var hit = '';
+        for (var h = 0; h < HOSTS.length; h++) {
+          var fh = String(HOSTS[h]).toLowerCase().trim();
+          if (fh && (host === fh || (host.length > fh.length && host.slice(host.length - fh.length - 1) === '.' + fh))) { hit = fh; break; }
+        }
+        if (hit) free.push({company_id: r.company_id, domain: r.domain, company: r.company, host: hit});
+        else fetch.push(r);
+      }
+      return {fetch_json: JSON.stringify(fetch), free_json: JSON.stringify(free), fetch_count: fetch.length, free_count: free.length};
+      })
+
+  # Step 1c. Save the free-builder companies: no fetch, scrape STOPPED, ICP decided (same wording as check_icp_fit).
+  - id: save_free_builders
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ (outputs.split_free_builders.outputs.free_count ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      batch_id: "{{ execution.id }}"
+      free: "{{ outputs.split_free_builders.outputs.free_json }}"
+    sql: |
+      INSERT INTO {{ render(vars.target) }} (
+        list_id, company_id, domain, company, scrape_status, scrape_error, page_count, scrape_cost_usd,
+        scrape_batch_id, scrape_started_at, scrape_finished_at, scrape_seconds, scrape_method,
+        icp_status, icp_fit, icp_confidence, icp_gate, icp_reason, icp_primary_service, icp_answers, icp_cost_usd,
+        icp_error, icp_batch_id, icp_started_at, icp_finished_at, updated_at
+      )
+      SELECT CAST(:list_id AS bigint), f.company_id, lower(f.domain), NULLIF(f.company, ''), 'STOPPED',
+             'free site builder host (' || f.host || '), not fetched, treated as a solo freelancer', 0, 0,
+             :batch_id, now(), now(), 0, 'skipped',
+             'OK', false, 0.9, 'G1',
+             'website is on a free site builder or social profile (' || f.host || '), treated as a solo freelancer, so it fails gate 1',
+             'freelance solo services',
+             jsonb_build_array(jsonb_build_object('id', 'free_builder', 'tree', 'G1 free site builder host', 'host', f.host)),
+             0, NULL, :batch_id, now(), now(), now()
+      FROM jsonb_to_recordset(CAST(:free AS jsonb)) AS f(company_id bigint, domain text, company text, host text)
+      ON CONFLICT (list_id, company_id) DO UPDATE SET
+        domain = EXCLUDED.domain, company = EXCLUDED.company,
+        scrape_status = EXCLUDED.scrape_status, scrape_error = EXCLUDED.scrape_error, site_text = NULL, pages = NULL,
+        page_count = EXCLUDED.page_count, scrape_cost_usd = EXCLUDED.scrape_cost_usd,
+        scrape_batch_id = EXCLUDED.scrape_batch_id, scrape_started_at = EXCLUDED.scrape_started_at,
+        scrape_finished_at = EXCLUDED.scrape_finished_at, scrape_seconds = EXCLUDED.scrape_seconds,
+        scrape_method = EXCLUDED.scrape_method,
+        icp_status = EXCLUDED.icp_status, icp_fit = EXCLUDED.icp_fit, icp_confidence = EXCLUDED.icp_confidence,
+        icp_gate = EXCLUDED.icp_gate, icp_reason = EXCLUDED.icp_reason, icp_primary_service = EXCLUDED.icp_primary_service,
+        icp_answers = EXCLUDED.icp_answers, icp_cost_usd = EXCLUDED.icp_cost_usd, icp_error = EXCLUDED.icp_error,
+        icp_batch_id = EXCLUDED.icp_batch_id, icp_started_at = EXCLUDED.icp_started_at,
+        icp_finished_at = EXCLUDED.icp_finished_at, updated_at = now()
+
   # Step 2. Read the whole batch with plain HTTP requests. Writes stage.csv (one row per site, with text) to internal
   # storage and returns only counts and the small FALLBACK list as outputs.
   - id: plain_fetch
     type: io.kestra.plugin.scripts.python.Commands
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ (outputs.split_free_builders.outputs.fetch_count ?? 0) > 0 }}"
     timeout: PT45M
     containerImage: python:3.13-slim
     taskRunner:
@@ -136,7 +248,7 @@ tasks:
       include:
         - scripts/plain_fetch.py
     inputFiles:
-      companies.json: "{{ outputs.pick_companies.rows | toJson }}"
+      companies.json: "{{ outputs.split_free_builders.outputs.fetch_json }}"
     outputFiles:
       - stage.csv
       - plain_results.jsonl
@@ -151,7 +263,7 @@ tasks:
   # Step 3. Load the plain results into the staging table (COPY, one round trip for the whole batch).
   - id: load_stage
     type: io.kestra.plugin.jdbc.postgresql.CopyIn
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ (outputs.split_free_builders.outputs.fetch_count ?? 0) > 0 }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -182,7 +294,7 @@ tasks:
   # Step 4. Save the OK and DEAD sites into the results table (scrape_method = plain, cost 0).
   - id: save_plain_rows
     type: io.kestra.plugin.jdbc.postgresql.Query
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ (outputs.split_free_builders.outputs.fetch_count ?? 0) > 0 }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -455,7 +567,7 @@ tasks:
   - id: log_summary
     type: io.kestra.plugin.core.log.Log
     message: >-
-      Batch {{ execution.id }} ({{ render(vars.target) }}): picked {{ outputs.pick_companies.size }};
+      Batch {{ execution.id }} ({{ render(vars.target) }}): picked {{ outputs.pick_companies.size }}; free builder (not fetched) {{ outputs.split_free_builders.outputs.free_count ?? 0 }};
       plain OK {{ outputs.summarize.row.plain_ok }}, plain DEAD (STOPPED) {{ outputs.summarize.row.plain_dead }},
       sent to treg {{ outputs.plain_fetch.vars.fallback_count ?? 0 }} (treg OK {{ outputs.summarize.row.treg_ok }},
       treg STOPPED {{ outputs.summarize.row.treg_stopped }}), ERROR {{ outputs.summarize.row.error_count }};
