@@ -1,0 +1,43 @@
+id: git_push_flows
+namespace: system
+description: |
+  Snapshots every flow in forestleads and its child namespaces (leadgen, tools) to GitHub:
+  wesley-forestleads/systems, branch main, folder flows/.
+  Manual only. dry_run defaults to true: it lists what would change and commits nothing.
+  Set dry_run to false to commit and push.
+  Needs two kinds of secrets in namespace system:
+  GITHUB_TOKEN (fine-grained token, Contents read and write, repo systems only), and
+  KESTRA_API_USER / KESTRA_API_PASSWORD (a Kestra login, so the task can read flows from this Kestra's API).
+
+labels:
+  purpose: git-sync
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    description: true = preview only, false = commit and push
+  - id: message
+    type: STRING
+    defaults: "Kestra flow snapshot"
+
+tasks:
+  - id: push
+    type: io.kestra.plugin.git.PushFlows
+    url: https://github.com/wesley-forestleads/systems
+    username: wesley-forestleads
+    password: "{{ secret('GITHUB_TOKEN') }}"
+    branch: main
+    auth:
+      username: "{{ secret('KESTRA_API_USER') }}"
+      password: "{{ secret('KESTRA_API_PASSWORD') }}"
+    sourceNamespace: forestleads
+    includeChildNamespaces: true
+    gitDirectory: flows
+    commitMessage: "{{ inputs.message }}"
+    delete: true
+    dryRun: "{{ inputs.dry_run }}"
