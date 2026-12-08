@@ -3,7 +3,7 @@ namespace: forestleads.leadgen
 
 description: |
   Stage 4 of the lead-enrichment pipeline. Writes the cold-email personalization for each company that is ready to be emailed,
-  with forestleads.tools.personalize_company (4 DeepSeek calls on the saved website text), and saves the result on the
+  with forestleads.tools.personalize_one_call (1 DeepSeek call on the saved website text; switched from personalize_company 2026-12-08), and saves the result on the
   company's row in public.enrich_companies (variable results_table) as soon as that company finishes.
   The work is done once per company. Every sendable person at the company shares the result.
   Picks companies of the list with scrape_status OK, icp_status OK, icp_fit true, no personalization yet (pers_status empty),
@@ -11,7 +11,7 @@ description: |
   Order: scrape_started_at (the order stage 1 scraped them in). Only one batch runs at a time (flow concurrency 1).
   dry_run true: picks and counts only. Calls nothing, writes nothing, and outputs would_process and estimated_cost_usd
   (variable est_cost_per_company, a peak-hours estimate of DeepSeek cost). Both are computed in SQL, so nothing big travels through Kestra.
-  Needs secret DEEPSEEK_API_KEY (read by personalize_company). Untested with a real key.
+  Needs secret DEEPSEEK_API_KEY (read by personalize_one_call).
 
 concurrency:
   behavior: QUEUE
@@ -53,7 +53,7 @@ variables:
   results_table: public.enrich_companies
   people_table: public.enrich_people
   # Estimated DeepSeek cost per company in USD, PEAK-hours price (off-peak is half). Measure a real batch and change it.
-  est_cost_per_company: 0.0102
+  est_cost_per_company: 0.0018
 
 tasks:
   # Step 1. Pick the next batch. Only ids, domain and name leave the database here; the site text (up to 30,000
@@ -122,7 +122,7 @@ tasks:
       - id: run_personalize
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.tools
-        flowId: personalize_company
+        flowId: personalize_one_call
         wait: true
         transmitFailed: false
         allowFailure: true
@@ -183,7 +183,7 @@ tasks:
           var status, error;
           if (stateBad || okFlag === null) {
             status = 'ERROR';
-            error = 'personalize_company subflow ended ' + (STATE === null ? 'without a state' : STATE) +
+            error = 'personalize_one_call subflow ended ' + (STATE === null ? 'without a state' : STATE) +
                     (okFlag === null ? ' and returned no outputs' : '') +
                     (EXEC ? ' (execution ' + EXEC + ')' : '');
           } else if (okFlag === true) {

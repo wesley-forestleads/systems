@@ -1,0 +1,392 @@
+id: personalize_one_call
+namespace: forestleads.tools
+
+description: |
+  Write cold-email personalization for ONE company from website text that was already scraped, with ONE DeepSeek call.
+    Drop-in alternative to forestleads.tools.personalize_company: same inputs, same outputs (ok, personalization, personalization_source,
+    case_study_line, achievement_line, variable_1, research_json, input_tokens, output_tokens, cost_usd, error).
+    One call returns {type, x, client_name, client_kind, evidence, ai_variable_1}. The site text comes first in the prompt so DeepSeek can cache the prefix.
+    Code then builds "I saw you " + x + ", impressive." and checks it (numbers in site text, client name real and a company, evidence quote present, length 110 case study / 120 achievement, weak achievement block).
+    If the model says none or a check fails, personalization is the same generic line personalize_company uses, and variable_1 comes from the same call.
+    research_json holds the model reply (the raw JSON) instead of the researcher output; s4 stores it unchanged.
+    Never fails the execution on an LLM error or timeout: ok is false when the call failed or site_text is empty; error says why.
+    Secret: DEEPSEEK_API_KEY.
+
+variables:
+  model: deepseek-flash
+  # USD per 1,000,000 tokens, PEAK rate (off-peak is half). Cache hits are priced at the hit rate below.
+  price_input_usd_per_million: "0.30"
+  price_cache_hit_usd_per_million: "0.006"
+  price_output_usd_per_million: "1.20"
+  nl: "\n"
+  instructions: |
+    Task: from the website text above, return ONE JSON object with two jobs.
+    
+    JOB A, an opener fragment. Write ONE short fragment for a cold email opener "I saw you ___, impressive." about the company named above, using ONLY the website text above. You cannot browse. Do not use outside knowledge.
+    
+    Priority:
+    1. "case_study": the best case study or testimonial where the company achieved a concrete result for a client that is a named company or brand (never a person, never a placeholder such as XYZ Corp, Acme, Client A, Company X, never an unnamed "a health clinic" or "an eCommerce brand"). A person who gives a testimonial is NOT the client: use the company or brand they represent, and if the text names only the person, skip it. If an item has no named company or brand, skip it and move on to the next best case study, then achievement, then none.
+    Skip any case study without a concrete result or deliverable.
+    2. else "achievement": the best concrete achievement of the company itself (a named award, a named notable client or brand they work with, a measurable result, a scale figure). Not years in business, founding story, founder background, degrees, services offered, free offers or generic claims.
+    3. else "none".
+    
+    Rules for x: ONLY the fragment that completes "I saw you ___, impressive." Start with a lowercase past-tense verb (examples: "grew Acme's leads 211% in 6 months", "won the 2024 Webby Award for Best Branding"). No leading "I saw you", no trailing ", impressive.", no quotes. Keep x short so the whole sentence "I saw you " + x + ", impressive." is at most 110 characters for case_study (x at most 85 characters) and at most 120 for achievement (x at most 95 characters). Be terse. Copy every number exactly as written on the site (same digits, same commas, same symbols). Never round, shorten or abbreviate a number (no "215M" for "215,608,479"). If you cannot fit the number, pick another fact. Use no em dashes. Name the client the way the site does.
+    
+    JOB B, ai_variable_1. Follow the VARIABLE 1 INSTRUCTIONS below exactly, independent of job A. The "lead" is the company named above.
+    
+    Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of the client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "an exact quote copied verbatim from the website text that supports x", "ai_variable_1": "..."}. If type is none, x, client_name, client_kind and evidence are empty strings. ai_variable_1 is always filled (the phrase, or 'services').
+    
+    VARIABLE 1 INSTRUCTIONS (the output goes in the ai_variable_1 field of the JSON above, as a plain string, not as a separate JSON object):
+        CONTEXT:
+        Three parties exist in this workflow: the AGENCY (runs the campaign), the SENDER (the agency's client, who sends the outreach email), and the LEAD (the company being researched and emailed). As background only: the sender sells a done-for-you appointment-setting service to agencies like the lead, helping the lead get more customers. This describes the SENDER, not the lead. Do not assume the value you are looking for relates to the sender. The value you must find is always an attribute of the LEAD. You are enriching ONE lead at a time using ONLY the lead's website text provided below under INPUT (text already collected from the homepage and up to 5 inner pages of the lead's website). You cannot browse. Do not use outside knowledge and do not use LinkedIn.
+    
+        OBJECTIVE:
+        Produce ONE bare phrase naming the specific service or offering that the lead itself sells. This phrase will be pasted verbatim into the token <<FILL_THIS>> inside fixed outreach sentences, and the surrounding wording will never be edited. Your phrase must read as natural, grammatical, lead-specific English in every sentence below once inserted.
+    
+        INSTRUCTIONS:
+        The exact sentences your answer will be inserted into (verbatim, do not alter):
+        [email body] If I could get your agency in front of 15-25 qualified decision-makers ready to talk about <<FILL_THIS>> within the next 30 days, would you be open to a short conversation?
+        [follow-up 1] If I focused purely on decision-makers already actively looking for your <<FILL_THIS>>, would a short call make sense this week?
+    
+        MARKER MEANING:
+        <<FILL_THIS>> is the ONE spot where your answer goes. You output ONLY the bare phrase that belongs there -- never the full sentence, never the marker itself. If a sentence set elsewhere contains <<other-slot>>, that marks a different value filled in by a separate step -- never write a value for that marker; only make sure your own answer reads correctly next to it. The << >> markers are NOT data columns -- never read them as inputs, unlike the website text provided below under INPUT, which IS the real input to read.
+    
+        STEP 1 -- CATEGORY CHECK (silent):
+        Two clues fix the category: (a) the HEAD NOUN behind this field is 'service' -- the lead's own service or offering; (b) the words touching <<FILL_THIS>> in the sentences above: 'decision-makers ready to talk about <<FILL_THIS>>' (someone else wants to discuss it) and 'decision-makers already actively looking for your <<FILL_THIS>>' (the word 'your' confirms it belongs to the lead). Both clues agree: the blank is the lead's own specific service or offering, not the lead's customers, not the lead's industry label alone, not an abstract outcome. If clues ever conflict, trust the sentence wording and note the mismatch in the description field.
+    
+        STEP 2 -- RESEARCH:
+        Read the lead's website text provided below under INPUT to identify the specific service(s) the lead sells -- look for named service lines, specializations, or offerings, not just a generic industry label. If the website text is missing or too thin, do not use any other source; apply the FALLBACK rule below. Pick the most specific, lead-particular service description available. If your candidate would read identically for every company in the campaign, it is too generic -- dig for what this specific lead actually sells.
+    
+        STEP 3 -- FORM THE CANDIDATE as a bare phrase (no leading article, no trailing punctuation).
+    
+        STEP 4 -- GRAMMAR FIT TEST (silent): Replace <<FILL_THIS>> with the candidate in EVERY sentence above and read each full sentence. It must be natural, grammatical English: correct singular/plural agreement, no doubled or missing article, correct fit after 'about' and after 'your', natural casing. The candidate must NOT repeat any fixed word already touching the blank (for example, do not start with 'qualified' or 'decision-makers' since those words are fixed in the surrounding text). If it fails in even one sentence, revise until it passes in all.
+    
+        STEP 5 -- LOGIC CHECK (silent): Plug the candidate into each sentence and confirm it makes sense, not just reads grammatically. The blank must be a service/offering the lead sells -- not who the lead serves, not an internal metric, not a vague abstraction. If it fails, fix the head noun to 'service(s)' or a specific offering name and keep the lead-specific detail as a modifier.
+    
+        STEP 6 -- SPECIFICITY TEST (silent): Reject vague marketing abstractions ('growth', 'success', 'solutions', 'results') and anything that would read identically for every lead in the campaign. Pick the concrete, lead-specific service the frame calls for.
+    
+        EXAMPLES (BAD -> GOOD):
+        1. Lead: a commercial roofing company. BAD: 'roofing' -- fails because 'looking for your roofing' reads like the physical material, not a service, so it answers the wrong question. GOOD: 'roofing services'. Verified in both sentences: 'ready to talk about roofing services within the next 30 days' and 'already actively looking for your roofing services' -- both read naturally.
+        2. Lead: a fleet logistics company. BAD: 'growth' -- too generic, a vague marketing abstraction that fits any company. GOOD: 'fleet maintenance services'.
+        3. Lead: an IT staffing firm. BAD: 'candidates' -- wrong kind of thing, this names who the lead supplies, not the service itself. GOOD: 'IT staffing solutions'.
+        4. Lead: a boutique accounting firm. BAD: 'qualified clients' -- repeats the fixed word 'qualified' already next to the blank and answers who the lead serves, not what it sells. GOOD: 'tax advisory services'.
+    
+        OUTPUT RULES:
+        - The ai_variable_1 must be a bare phrase with NO leading article ('a' / 'an' / 'the') and NO trailing punctuation.
+        - Format: see the single JSON object above.
+        - The ai_variable_1 must read as natural, grammatical English in EVERY sentence above once plugged into <<FILL_THIS>>, agreeing in number with the fixed words around the blank in each sentence.
+        - Use natural casing: keep acronyms and brand names capitalized (e.g. 'HVAC', 'SaaS'); keep ordinary nouns lowercase.
+        - The ai_variable_1 must be ONE short phrase that works in ALL sentences above at once. If no single value fits every sentence naturally, pick the most general wording that still reads correctly in every one.
+        - FALLBACK: if the value genuinely cannot be found from the website text provided below, or if no candidate passes both the GRAMMAR FIT TEST and the LOGIC CHECK, output the fallback phrase 'services', which still passes the GRAMMAR FIT TEST in every sentence above.
+        - Output just the value. No preamble, no quotes, no explanation, no markers.
+        - Put the value in the ai_variable_1 field of the single JSON object described above. Do not output a second JSON object.
+
+inputs:
+  - id: company
+    type: STRING
+    defaults: ""
+    description: Company name.
+
+  - id: domain
+    type: STRING
+    defaults: ""
+    description: Company website domain, for example example.com.
+
+  - id: site_text
+    type: STRING
+    defaults: ""
+    description: Website text already scraped (markdown output of scrape_site, up to about 30,000 characters).
+
+tasks:
+  - id: call
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ (inputs.site_text | trim) != '' }}"
+    uri: https://api.deepseek.com/chat/completions
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('DEEPSEEK_API_KEY') }}"
+    body: |
+      {{ {
+        "model": vars.model,
+        "temperature": 0.2,
+        "max_tokens": 500,
+        "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_object"},
+        "messages": [
+          {"role": "user", "content": "Company = " ~ (inputs.company | trim) ~ vars.nl ~ "Website: " ~ (inputs.domain | trim) ~ vars.nl ~ vars.nl ~ "WEBSITE TEXT:" ~ vars.nl ~ inputs.site_text ~ vars.nl ~ vars.nl ~ "=====" ~ vars.nl ~ vars.instructions}
+        ]
+      } | toJson }}
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT100S
+    timeout: PT120S
+    allowFailure: true
+
+  - id: build_result
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - ok
+      - personalization
+      - personalization_source
+      - case_study_line
+      - achievement_line
+      - variable_1
+      - research_json
+      - input_tokens
+      - output_tokens
+      - cost_usd
+      - error
+    script: |
+      (function() {
+      var SITE = {{ ((inputs.site_text | trim) != '') | toJson }};
+      var SITE_TEXT = {{ inputs.site_text | toJson }};
+      var BODY = {{ (outputs.call.body ?? null) | toJson }};
+      var CODE = {{ (outputs.call.code ?? null) | toJson }};
+      var P_IN = parseFloat({{ vars.price_input_usd_per_million | toJson }});
+      var P_HIT = parseFloat({{ vars.price_cache_hit_usd_per_million | toJson }});
+      var P_OUT = parseFloat({{ vars.price_output_usd_per_million | toJson }});
+      var GENERIC = 'I was just checking out your website and I had a quick question.';
+      function parseJson(s) {
+        if (typeof s === 'string') { try { return JSON.parse(s); } catch (e) { return null; } }
+        return s;
+      }
+      var QUOTES = ['"', "'", '`', '“', '”', '‘', '’'];
+      function stripQuotes(s) {
+        s = String(s || '').trim();
+        var changed = true;
+        while (changed && s.length >= 2) {
+          changed = false;
+          if (QUOTES.indexOf(s.charAt(0)) >= 0 && QUOTES.indexOf(s.charAt(s.length - 1)) >= 0) {
+            s = s.slice(1, -1).trim();
+            changed = true;
+          }
+        }
+        return s;
+      }
+      function clean(s) { return stripQuotes(String(s || '').replace(/\s+/g, ' ').trim()); }
+
+      // Blank, "empty box", "nothing", "N/A" (any case, trailing punctuation ignored) count as empty.
+      function isEmptyish(s) {
+        var t = String(s || '').toLowerCase().replace(/[\s.!?]+$/g, '').trim();
+        return t === '' || t === 'empty box' || t === 'nothing' || t === 'n/a' || t === 'null' || t.indexOf('empty box') >= 0;
+      }
+
+      // Placeholder client names that the prompts forbid. Single-letter ones need the capital letter, so "company a decade" is not caught.
+      var BANNED = [/\bxyz corp/i, /\bacme\b/i, /\b[Cc]lient A\b/, /\b[Cc]ompany A\b/, /\b[Cc]ompany X\b/, /\b[Cc]ompany Y\b/,
+                    /\ban unknown client\b/i, /\bblind works\b/i, /\babc corp/i, /\babc industry\b/i, /\b[Cc]lient B\b/];
+      function isBanned(s) {
+        for (var i = 0; i < BANNED.length; i++) { if (BANNED[i].test(s)) return true; }
+        return false;
+      }
+
+
+      // Every number-like token in a line must also appear in the site text (commas, case, $ and spacing ignored).
+      function normNum(t) {
+        return String(t || '').toLowerCase().replace(/\u00d7/g, 'x')
+          .replace(/(\d),(?=\d)/g, '$1').replace(/(\d),(?=\d)/g, '$1')
+          .replace(/(\d)\s*(?:million|mil)\b/g, '$1m').replace(/(\d)\s*(?:thousand)\b/g, '$1k').replace(/(\d)\s*(?:billion)\b/g, '$1b')
+          .replace(/(\d)\s+(%|x\b)/g, '$1$2').replace(/\$/g, '');
+      }
+      function numTokens(t) {
+        var m = normNum(t).match(/\d+(?:\.\d+)?(?:%|x|k|m|b)?(?![a-z0-9])/g);
+        return m || [];
+      }
+      var SITE_NUMS = null;
+      function numbersInSite(line) {
+        if (SITE_NUMS === null) {
+          SITE_NUMS = {};
+          numTokens(SITE_TEXT).forEach(function (k) { SITE_NUMS[k] = true; });
+        }
+        return numTokens(line).every(function (k) { return SITE_NUMS[k] === true; });
+      }
+      // An achievement that only says what the company offers, with no digit and no proper noun, is filler. "free ..." is an offer.
+      function isGenericAchievement(s) {
+        var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
+        if (/\bfree\b/i.test(body)) return true;
+        var hasDigit = /\d/.test(body);
+        var hasProper = /(^|[\s(])[A-Z][A-Za-z]+/.test(body);
+        if (hasDigit || hasProper) return false;
+        return /\b(offer|offers|offering|offered|provide|provides|providing|specializ\w*|specialis\w*|services?|solutions?|help|helps|helping|focus\w*)\b/i.test(body);
+      }
+
+      // v4 safety net: weak "achievements" (tenure, personal history, origin stories, services, offers, unnamed awards).
+      // HARD patterns are always weak. SOFT patterns (a "since YEAR" tenure tag, "countries", travel) are weak only when
+      // the line has no named client or brand, no named award, and no number-led scale figure.
+      var HARD_WEAK = [
+        /\b(?:\d+\+?|over \d+|more than \d+|nearly \d+|almost \d+)\s*(?:years?|yrs?|decades?)\b/i,
+        /\b(?:years?|decades?) of (?:experience|expertise|industry)/i,
+        /\b(?:in business|in the industry|experience in)\b/i,
+        /\bfirst in (?:my|your|his|her|their|the) family\b/i,
+        /\bgraduat/i, /\bdegree\b/i, /\buniversity\b/i, /\bcollege\b/i,
+        /\blaunched as\b/i, /\bfounded\b/i, /\bfounder[- ]led\b/i, /\bstarted (?:as|in|out)\b/i, /\bbegan as\b/i, /\bborn\b/i
+      ];
+      var SOFT_WEAK = [
+        /\bsince (?:19|20)\d\d\b/i,
+        /\bcountries\b/i, /\bpassport\b/i, /\btravel/i, /\bvisited\b/i, /\blived in\b/i
+      ];
+      // Offer / service lines: weak even when they contain a digit ("offer streaming ads ... 30% less").
+      var OFFER_WEAK = [
+        /\byou (?:offer|provide|specializ\w*|specialis\w*|deliver)\b/i,
+        /\d\s*%\s*(?:less|more|cheaper)\b/i
+      ];
+      var AWARD_WORDS = /\b(?:winner|won|award|awards|awarded|award-winning|honou?r|recogni[sz]ed)\b/i;
+      function hasNamedThing(body) {
+        // Capitalised words that are not just a place after "in/across/based in ...".
+        var t = body.replace(/\b(?:across|throughout|around|based in)\s+[A-Z][A-Za-z.\-']*(?:\s+[A-Z][A-Za-z.\-']*)*/g, ' ');
+        return /(?:^|[\s(])[A-Z][A-Za-z0-9&.\-']*/.test(t);
+      }
+      function hasScaleFigure(body) {
+        var t = body.replace(/\bsince (?:19|20)\d\d\b/ig, ' ');
+        return /(?:^|[\s(\$])\d[\d,.]*\+?[MKBmkb]?\s+[A-Za-z]/.test(t);
+      }
+      function isWeakAchievement(s) {
+        var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
+        var i;
+        for (i = 0; i < OFFER_WEAK.length; i++) { if (OFFER_WEAK[i].test(s)) return true; }
+        for (i = 0; i < HARD_WEAK.length; i++) { if (HARD_WEAK[i].test(body)) return true; }
+        var hasAward = AWARD_WORDS.test(body);
+        var named = hasNamedThing(body);
+        var scale = hasScaleFigure(body);
+        for (i = 0; i < SOFT_WEAK.length; i++) {
+          if (SOFT_WEAK[i].test(body) && !(named || scale)) return true;
+        }
+        // winner / award talk needs a proper-noun award name (a capitalised word or digit-led name).
+        if (hasAward && !named) return true;
+        return false;
+      }
+
+      function alnum(s) {
+        return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      }
+      function squash(s) { return String(s || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, ' ').trim(); }
+
+      // Client name matching. Strip possessives, suffixes (Inc, LLC, Co, Company, Corp, Ltd) and punctuation.
+      var SUFFIX = {inc: 1, llc: 1, co: 1, company: 1, corp: 1, corporation: 1, ltd: 1, limited: 1, the: 1, and: 1, of: 1};
+      function nameWords(n) {
+        return String(n || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/s'(?=\s|$)/g, 's')
+          .replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(function (w) { return w !== '' && SUFFIX[w] !== 1; });
+      }
+      function wordsIn(text) {
+        var o = {};
+        String(text || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).forEach(function (w) { o[w] = true; });
+        return o;
+      }
+      // True when the first distinctive word of the name (3+ characters) is a whole word of the text.
+      function nameIn(name, text) {
+        var w = nameWords(name).filter(function (x) { return x.length >= 3; });
+        if (w.length === 0) return false;
+        return wordsIn(text)[w[0]] === true;
+      }
+      var SITE_WORDS = null;
+      function nameInSite(name) {
+        var w = nameWords(name).filter(function (x) { return x.length >= 3; });
+        if (w.length === 0) return false;
+        if (SITE_WORDS === null) SITE_WORDS = wordsIn(SITE_TEXT);
+        return SITE_WORDS[w[0]] === true;
+      }
+
+      var res = {ok: false, personalization: GENERIC, personalization_source: 'generic', case_study_line: '', achievement_line: '', variable_1: 'services',
+                 research_json: '', input_tokens: 0, output_tokens: 0, cost_usd: 0, error: ''};
+      if (!SITE) { res.error = 'site_text is empty, no call was made'; return res; }
+      if (CODE === null || CODE === undefined) { res.error = 'call: no response (task failed before or during the request: missing secret, timeout or connection error)'; return res; }
+      var b = parseJson(BODY);
+      var hit = 0, miss = 0;
+      if (b && b.usage) {
+        res.input_tokens = Number(b.usage.prompt_tokens) || 0;
+        res.output_tokens = Number(b.usage.completion_tokens) || 0;
+        hit = Number(b.usage.prompt_cache_hit_tokens) || 0;
+        miss = Number(b.usage.prompt_cache_miss_tokens);
+        if (isNaN(miss)) miss = res.input_tokens - hit;
+        res.cost_usd = Math.round(((miss * P_IN + hit * P_HIT + res.output_tokens * P_OUT) / 1000000) * 100000000) / 100000000;
+      }
+      if (CODE !== 200) {
+        var m = (b && b.error && b.error.message) ? String(b.error.message).slice(0, 120) : '';
+        res.error = 'call: HTTP ' + CODE + (m ? ': ' + m : '');
+        return res;
+      }
+      var ch = (b && b.choices && b.choices.length) ? b.choices[0] : null;
+      var txt = (ch && ch.message && typeof ch.message.content === 'string') ? ch.message.content : null;
+      if (txt === null) { res.error = 'call: no content in reply'; return res; }
+      if (ch.finish_reason === 'length') { res.error = 'call: reply cut off at max_tokens'; return res; }
+      var o = parseJson(txt.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
+      if (!o || typeof o !== 'object') { res.error = 'call: reply is not JSON'; return res; }
+      res.ok = true;
+      res.research_json = JSON.stringify(o);
+      var errors = [];
+
+      // Variable 1: same checks as personalize_company (clean, empty/banned, no marker, max 6 words), fallback 'services'.
+      var cand = clean(typeof o.ai_variable_1 === 'string' ? o.ai_variable_1 : '').replace(/[\s.,;:!?]+$/g, '').trim();
+      if (cand !== '' && !isEmptyish(cand) && !isBanned(cand) && cand.indexOf('<<') < 0 && cand.split(' ').length <= 6) res.variable_1 = cand;
+
+      // Opener line.
+      var type = String(o.type || 'none');
+      var x = clean(o.x), client = clean(o.client_name), kind = String(o.client_kind || '').toLowerCase(), ev = clean(o.evidence);
+      var why = '';
+      var line = '';
+      if (type === 'none' || x === '' || isEmptyish(x)) { why = 'model said none'; }
+      else if (type !== 'case_study' && type !== 'achievement') { why = 'bad type'; }
+      else {
+        line = 'I saw you ' + x.replace(/^I saw you\s+/i, '').replace(/,?\s*impressive\.?$/i, '') + ', impressive.';
+        if (ev === '' || alnum(SITE_TEXT).indexOf(alnum(ev)) < 0) why = 'evidence quote not in site text';
+        else if (isBanned(line)) why = 'placeholder client';
+        else if (!numbersInSite(line)) why = 'number not in site text';
+        else if (type === 'case_study') {
+          if (client === '' || isBanned(client)) why = 'no client name';
+          else if (kind === 'person') why = 'client is a person';
+          else if (!nameInSite(client)) why = 'client name not in site text';
+          else if (!nameIn(client, line)) why = 'client name not in line';
+          else if (line.length > 110) why = 'too long (case study > 110)';
+        } else {
+          if (line.length > 120) why = 'too long (achievement > 120)';
+          else if (isGenericAchievement(line)) why = 'generic achievement';
+          else if (isWeakAchievement(line)) why = 'weak achievement';
+        }
+      }
+      if (why === '') {
+        res.personalization = line;
+        res.personalization_source = type;
+        if (type === 'case_study') res.case_study_line = line; else res.achievement_line = line;
+      } else if (why !== 'model said none') {
+        errors.push('line check: ' + why + ' (model wrote: ' + line.slice(0, 120) + ')');
+      }
+      // Errors list stays short; a failed check is information, the call itself was fine.
+      res.error = errors.join('; ');
+      return res;
+      })
+
+outputs:
+  - id: ok
+    type: BOOL
+    value: "{{ outputs.build_result.outputs.ok }}"
+  - id: personalization
+    type: STRING
+    value: "{{ outputs.build_result.outputs.personalization }}"
+  - id: personalization_source
+    type: STRING
+    value: "{{ outputs.build_result.outputs.personalization_source }}"
+  - id: case_study_line
+    type: STRING
+    value: "{{ outputs.build_result.outputs.case_study_line }}"
+  - id: achievement_line
+    type: STRING
+    value: "{{ outputs.build_result.outputs.achievement_line }}"
+  - id: variable_1
+    type: STRING
+    value: "{{ outputs.build_result.outputs.variable_1 }}"
+  - id: research_json
+    type: STRING
+    value: "{{ outputs.build_result.outputs.research_json }}"
+  - id: input_tokens
+    type: INT
+    value: "{{ outputs.build_result.outputs.input_tokens }}"
+  - id: output_tokens
+    type: INT
+    value: "{{ outputs.build_result.outputs.output_tokens }}"
+  - id: cost_usd
+    type: FLOAT
+    value: "{{ outputs.build_result.outputs.cost_usd }}"
+  - id: error
+    type: STRING
+    value: "{{ outputs.build_result.outputs.error }}"
