@@ -1,0 +1,33 @@
+id: git_sync_flows
+namespace: system
+description: |
+  Brings flows from GitHub (wesley-forestleads/systems, branch main, folder flows/) into Kestra.
+  Manual only. dry_run defaults to true: it lists what would change and applies nothing.
+  delete is off: flows that exist only in Kestra are never removed by this flow.
+  Needs the secret GITHUB_TOKEN in namespace system.
+
+labels:
+  purpose: git-sync
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    description: true = preview only, false = apply the changes to Kestra
+
+tasks:
+  - id: sync
+    type: io.kestra.plugin.git.SyncFlows
+    url: https://github.com/wesley-forestleads/systems
+    username: wesley-forestleads
+    password: "{{ secret('GITHUB_TOKEN') }}"
+    branch: main
+    gitDirectory: flows
+    targetNamespace: forestleads
+    includeChildNamespaces: true
+    delete: false
+    dryRun: "{{ inputs.dry_run }}"
