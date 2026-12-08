@@ -1,0 +1,295 @@
+id: s6_push_instantly
+namespace: forestleads.leadgen
+
+description: |
+  Stage 6: push READY people of a list into an existing Instantly campaign.
+  Needs sql/005_instantly_push.sql applied first (push_status, pushed_at, push_campaign_id, instantly_lead_id, push_run_id)
+  and the secret INSTANTLY_API_KEY.
+  dry_run = true (default): picks and counts only. No call to Instantly, no write to the database.
+  dry_run = false: POST https://api.instantly.ai/api/v2/leads/add in batches (max 1000 leads per request), then marks each
+  person PUSHED (Instantly created the lead) or SKIPPED (Instantly did not create it: duplicate, blocklist, bad email).
+  Picks only final_status = READY, push_status IS NULL, one row per email, and skips emails already PUSHED or on public.suppression.
+  Fields: email, first_name, last_name, company_name, website, personalization (Instantly core field, {{personalization}}),
+  custom_variables {"Variable 1": variable_1, "linkedIn": linkedin_url}. The key "Variable 1" must match the campaign merge field exactly.
+  The campaign is never created or started by this flow. Check the campaign status in Instantly before a real run.
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s6
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to push (enrich_people.list_id).
+
+  - id: campaign_id
+    type: STRING
+    required: true
+    description: Instantly campaign UUID. The campaign must already exist.
+
+  - id: batch_size
+    type: INT
+    defaults: 500
+    min: 1
+    max: 1000
+    description: Leads per API request (Instantly maximum is 1000).
+
+  - id: max_leads
+    type: INT
+    defaults: 1000
+    min: 1
+    description: Most people to push in this run. Keep it small for the first real run.
+
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    description: true = count and log only. false = really call Instantly and write the results.
+
+  - id: skip_if_in_workspace
+    type: BOOL
+    defaults: true
+    description: Let Instantly skip any email that already exists anywhere in the workspace.
+
+  - id: verify_leads_on_import
+    type: BOOL
+    defaults: false
+    description: Ask Instantly to verify emails on import. Costs Instantly credits and the emails are already verified by s3.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  people_table: public.enrich_people
+  companies_table: public.enrich_companies
+
+tasks:
+  # Step 1. Pick people and cut them into batches. One row per batch: batch_no, n, ids (JSON array).
+  - id: pick
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      max_leads: "{{ inputs.max_leads }}"
+      batch_size: "{{ inputs.batch_size }}"
+    sql: |
+      WITH picked AS (
+        SELECT * FROM (
+          SELECT DISTINCT ON (lower(btrim(p.final_email)))
+                 p.contact_id,
+                 lower(btrim(p.final_email)) AS email,
+                 btrim(ct.first_name) AS first_name,
+                 NULLIF(btrim(COALESCE(ct.last_name, '')), '') AS last_name,
+                 COALESCE(NULLIF(btrim(co.name_for_email), ''), co.name) AS company_name,
+                 COALESCE(NULLIF(btrim(co.website), ''), 'https://' || ec.domain) AS website,
+                 btrim(ec.personalization) AS personalization,
+                 btrim(ec.variable_1) AS variable_1,
+                 NULLIF(btrim(COALESCE(ct.linkedin_url, '')), '') AS linkedin_url
+          FROM {{ vars.people_table }} p
+          JOIN public.contacts ct ON ct.id = p.contact_id
+          JOIN {{ vars.companies_table }} ec ON ec.list_id = p.list_id AND ec.company_id = p.company_id
+          JOIN public.companies co ON co.id = p.company_id
+          WHERE p.list_id = CAST(:list_id AS bigint)
+            AND p.final_status = 'READY'
+            AND p.push_status IS NULL
+            AND btrim(COALESCE(p.final_email, '')) <> ''
+            AND btrim(COALESCE(ec.personalization, '')) <> ''
+            AND btrim(COALESCE(ec.variable_1, '')) <> ''
+            AND NOT EXISTS (
+              SELECT 1 FROM {{ vars.people_table }} x
+              WHERE x.list_id = p.list_id AND x.push_status = 'PUSHED'
+                AND lower(btrim(x.final_email)) = lower(btrim(p.final_email)))
+            AND NOT EXISTS (
+              SELECT 1 FROM public.suppression s
+              WHERE (s.email IS NOT NULL AND lower(s.email) = lower(btrim(p.final_email)))
+                 OR (s.domain IS NOT NULL AND lower(s.domain) = lower(split_part(btrim(p.final_email), '@', 2))))
+          -- One person per email: keep the owner of the address in contact_emails, then the Apollo-sourced row, then the lowest contact_id.
+          ORDER BY lower(btrim(p.final_email)),
+                   EXISTS (SELECT 1 FROM public.contact_emails oe
+                           WHERE oe.email = lower(btrim(p.final_email)) AND oe.contact_id = p.contact_id) DESC,
+                   (p.email_source = 'apollo') DESC,
+                   p.contact_id
+        ) d
+        ORDER BY d.contact_id
+        LIMIT CAST(:max_leads AS int)
+      ),
+      numbered AS (
+        SELECT picked.*, (row_number() OVER (ORDER BY contact_id) - 1) / CAST(:batch_size AS int) AS batch_no
+        FROM picked
+      )
+      SELECT batch_no,
+             count(*) AS n,
+             CAST(json_agg(contact_id ORDER BY contact_id) AS text) AS ids
+      FROM numbered
+      GROUP BY batch_no
+      ORDER BY batch_no
+
+  # Sample: the first 5 picked people as the flow would send them. Always runs, never writes. (The leads are built per batch
+  # in the loop, not in pick, because the full lead JSON of 5,000 people is larger than the 1 MB limit of a task result.)
+  - id: sample
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    runIf: "{{ outputs.pick.size > 0 }}"
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      ids: "{{ outputs.pick.rows[0].ids }}"
+    sql: |
+      SELECT CAST(json_agg(x.lead) AS text) AS leads FROM (
+        SELECT json_strip_nulls(json_build_object(
+                 'email', lower(btrim(p.final_email)),
+                 'first_name', btrim(ct.first_name),
+                 'last_name', NULLIF(btrim(COALESCE(ct.last_name, '')), ''),
+                 'company_name', COALESCE(NULLIF(btrim(co.name_for_email), ''), co.name),
+                 'website', COALESCE(NULLIF(btrim(co.website), ''), 'https://' || ec.domain),
+                 'personalization', btrim(ec.personalization),
+                 'custom_variables', json_strip_nulls(json_build_object('Variable 1', btrim(ec.variable_1),
+                                                                        'linkedIn', NULLIF(btrim(COALESCE(ct.linkedin_url, '')), ''))))) AS lead
+        FROM {{ vars.people_table }} p
+        JOIN public.contacts ct ON ct.id = p.contact_id
+        JOIN {{ vars.companies_table }} ec ON ec.list_id = p.list_id AND ec.company_id = p.company_id
+        JOIN public.companies co ON co.id = p.company_id
+        WHERE p.list_id = CAST(:list_id AS bigint)
+          AND p.contact_id IN (SELECT CAST(v AS bigint) FROM jsonb_array_elements_text(CAST(:ids AS jsonb)) v)
+        ORDER BY p.contact_id LIMIT 5
+      ) x
+
+  - id: log_sample
+    type: io.kestra.plugin.core.log.Log
+    runIf: "{{ outputs.pick.size > 0 }}"
+    message: "SAMPLE_LEADS {{ outputs.sample.row.leads }}"
+
+  - id: log_plan
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      List {{ inputs.list_id }} to campaign {{ inputs.campaign_id }}: {{ outputs.pick.size }} batch(es) picked
+      (batch_size {{ inputs.batch_size }}, max_leads {{ inputs.max_leads }}), dry_run={{ inputs.dry_run }}.
+
+  # Step 2. Real run only.
+  - id: push_if_real
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.dry_run == false and outputs.pick.size > 0 }}"
+    then:
+      - id: each_batch
+        type: io.kestra.plugin.core.flow.Loop
+        values: "{{ outputs.pick.rows }}"
+        concurrencyLimit: 1
+        tasks:
+          - id: build
+            type: io.kestra.plugin.jdbc.postgresql.Query
+            url: "{{ vars.jdbc_url }}"
+            username: "{{ secret('LEADSDB_USER') }}"
+            password: "{{ secret('LEADSDB_PASSWORD') }}"
+            fetchType: FETCH_ONE
+            parameters:
+              list_id: "{{ inputs.list_id }}"
+              ids: "{{ fromJson(item.value).ids }}"
+            sql: |
+              SELECT CAST(json_agg(json_strip_nulls(json_build_object(
+                       'email', lower(btrim(p.final_email)),
+                       'first_name', btrim(ct.first_name),
+                       'last_name', NULLIF(btrim(COALESCE(ct.last_name, '')), ''),
+                       'company_name', COALESCE(NULLIF(btrim(co.name_for_email), ''), co.name),
+                       'website', COALESCE(NULLIF(btrim(co.website), ''), 'https://' || ec.domain),
+                       'personalization', btrim(ec.personalization),
+                       'custom_variables', json_strip_nulls(json_build_object('Variable 1', btrim(ec.variable_1),
+                                                                              'linkedIn', NULLIF(btrim(COALESCE(ct.linkedin_url, '')), ''))))
+                     ) ORDER BY p.contact_id) AS text) AS leads
+              FROM {{ vars.people_table }} p
+              JOIN public.contacts ct ON ct.id = p.contact_id
+              JOIN {{ vars.companies_table }} ec ON ec.list_id = p.list_id AND ec.company_id = p.company_id
+              JOIN public.companies co ON co.id = p.company_id
+              WHERE p.list_id = CAST(:list_id AS bigint)
+                AND p.contact_id IN (SELECT CAST(v AS bigint) FROM jsonb_array_elements_text(CAST(:ids AS jsonb)) v)
+
+          - id: post
+            type: io.kestra.plugin.core.http.Request
+            uri: https://api.instantly.ai/api/v2/leads/add
+            method: POST
+            contentType: application/json
+            headers:
+              Authorization: "Bearer {{ secret('INSTANTLY_API_KEY') }}"
+            body: >-
+              {
+                "campaign_id": "{{ inputs.campaign_id }}",
+                "skip_if_in_workspace": {{ inputs.skip_if_in_workspace }},
+                "verify_leads_on_import": {{ inputs.verify_leads_on_import }},
+                "leads": {{ outputs.build.row.leads }}
+              }
+            retry:
+              type: exponential
+              interval: PT10S
+              maxInterval: PT2M
+              maxAttempts: 4
+              warningOnRetry: true
+
+          - id: log_result
+            type: io.kestra.plugin.core.log.Log
+            # The reply body may arrive as text, so read it with jq (works for text or object) and never fail on a missing key.
+            message: >-
+              Batch {{ fromJson(item.value).batch_no }}: {{ outputs.post.body | jq('{total_sent, leads_uploaded, duplicated_leads, skipped_count, in_blocklist, invalid_email_count, duplicate_email_count, remaining_in_plan, created: ((.created_leads // []) | length)}') | first | toJson }}
+
+          # Record the result. PUSHED when Instantly returned the lead in created_leads, otherwise SKIPPED.
+          - id: record
+            type: io.kestra.plugin.jdbc.postgresql.Query
+            url: "{{ vars.jdbc_url }}"
+            username: "{{ secret('LEADSDB_USER') }}"
+            password: "{{ secret('LEADSDB_PASSWORD') }}"
+            parameters:
+              list_id: "{{ inputs.list_id }}"
+              campaign_id: "{{ inputs.campaign_id }}"
+              run_id: "{{ execution.id }}"
+              ids: "{{ fromJson(item.value).ids }}"
+              created: "{{ outputs.post.body | jq('[.created_leads[]? | {email: (.email | ascii_downcase), id}]') | first | toJson }}"
+            sql: |
+              WITH ids AS (
+                SELECT CAST(v AS bigint) AS contact_id FROM jsonb_array_elements_text(CAST(:ids AS jsonb)) v
+              ),
+              created AS (
+                SELECT r.email, r.id FROM jsonb_to_recordset(CAST(:created AS jsonb)) AS r(email text, id text)
+              ),
+              t AS (
+                SELECT p.contact_id, c.id AS lead_id
+                FROM ids
+                JOIN {{ vars.people_table }} p
+                  ON p.list_id = CAST(:list_id AS bigint) AND p.contact_id = ids.contact_id AND p.push_status IS NULL
+                LEFT JOIN created c ON c.email = lower(btrim(p.final_email))
+              )
+              UPDATE {{ vars.people_table }} p
+              SET push_status = CASE WHEN t.lead_id IS NOT NULL THEN 'PUSHED' ELSE 'SKIPPED' END,
+                  instantly_lead_id = t.lead_id,
+                  pushed_at = now(),
+                  push_campaign_id = :campaign_id,
+                  push_run_id = :run_id,
+                  updated_at = now()
+              FROM t
+              WHERE p.list_id = CAST(:list_id AS bigint) AND p.contact_id = t.contact_id
+
+  - id: summarize
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+    sql: |
+      SELECT count(*) FILTER (WHERE final_status = 'READY') AS ready,
+             count(*) FILTER (WHERE final_status = 'READY' AND push_status = 'PUSHED') AS pushed,
+             count(*) FILTER (WHERE final_status = 'READY' AND push_status = 'SKIPPED') AS skipped,
+             count(*) FILTER (WHERE final_status = 'READY' AND push_status IS NULL) AS not_pushed
+      FROM {{ vars.people_table }}
+      WHERE list_id = CAST(:list_id AS bigint)
+
+  - id: log_summary
+    type: io.kestra.plugin.core.log.Log
+    message: >-
+      List {{ inputs.list_id }}: READY {{ outputs.summarize.row.ready }}, pushed {{ outputs.summarize.row.pushed }},
+      skipped {{ outputs.summarize.row.skipped }}, still to push {{ outputs.summarize.row.not_pushed }}.

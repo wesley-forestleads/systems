@@ -1,0 +1,29 @@
+id: instantly_leads_check
+namespace: forestleads.sandbox
+description: Read-only. Lists leads in an Instantly campaign (POST /api/v2/leads/list is a search, it changes nothing).
+
+inputs:
+  - id: campaign_id
+    type: STRING
+    defaults: 21e84eb6-fc4c-4531-81f2-907563309b2e
+  - id: limit
+    type: INT
+    defaults: 20
+  - id: search
+    type: STRING
+    defaults: ""
+
+tasks:
+  - id: list_leads
+    type: io.kestra.plugin.core.http.Request
+    uri: https://api.instantly.ai/api/v2/leads/list
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('INSTANTLY_API_KEY') }}"
+    body: '{"campaign": "{{ inputs.campaign_id }}", "limit": {{ inputs.limit }}{% if inputs.search != "" %}, "search": "{{ inputs.search }}"{% endif %}}'
+    allowFailure: true
+
+  - id: show
+    type: io.kestra.plugin.core.log.Log
+    message: "LEADS {{ outputs.list_leads.body | jq('[.items[]? | {id, email, status, personalization, v1: .payload[\"Variable 1\"], created: .timestamp_created}]') | first | toJson }}"

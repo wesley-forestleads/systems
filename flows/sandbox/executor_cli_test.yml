@@ -1,0 +1,39 @@
+id: executor_cli_test
+namespace: forestleads.sandbox
+description: Read-only proof that Kestra can call Executor headlessly through the executor CLI with an API token (lists Instantly campaigns). No writes.
+
+tasks:
+  - id: list_campaigns
+    type: io.kestra.plugin.scripts.shell.Commands
+    timeout: PT10M
+    containerImage: node:22
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+    env:
+      EXECUTOR_HOST: https://api.executor.sh
+      EXECUTOR_ACCESS_TOKEN: "{{ secret('EXECUTOR_API_KEY') }}"
+      EXECUTOR_NO_UPDATE_CHECK: "1"
+      EXECUTOR_DISABLE_ANALYTICS: "1"
+    commands:
+      - |
+        set +e
+        set -u
+        start=$(date +%s)
+        npm i -g executor@beta >/dev/null 2>&1 || { echo "npm install failed"; exit 1; }
+        echo "installed in $(( $(date +%s) - start ))s: $(executor --version 2>&1)"
+        echo "--- whoami (EXECUTOR_ACCESS_TOKEN)"
+        executor whoami 2>&1 | head -c 1500 || true
+        echo
+        echo "--- call listCampaign"
+        executor call tools.instantly.campaign.listCampaign \
+          --input '{"accountId":"acc_decf469c-f4d7-4835-a7ff-763c3dff0e96","input":{"query":{"limit":20}}}' \
+          > result.json 2> err.txt
+        rc=$?
+        head -c 800 result.json | head -c 300; echo
+        echo "exit=$rc total=$(( $(date +%s) - start ))s"
+        head -c 2500 err.txt
+        if [ $rc -eq 0 ]; then
+          node -e 'const r=JSON.parse(require("fs").readFileSync("result.json","utf8"));const v=r.execution?.value??r;const items=(v.items??v.value?.items??v.output?.items??[]);console.log("campaigns:",items.length);for(const c of items)console.log(c.id,"|",c.name,"| status",c.status);if(!items.length)console.log(JSON.stringify(r).slice(0,1500))'
+        fi
+        exit $rc

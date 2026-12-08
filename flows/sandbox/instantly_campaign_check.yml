@@ -1,0 +1,21 @@
+id: instantly_campaign_check
+namespace: forestleads.sandbox
+description: Read-only check of the INSTANTLY_API_KEY. One GET of a campaign. No writes.
+
+inputs:
+  - id: campaign_id
+    type: STRING
+    defaults: 21e84eb6-fc4c-4531-81f2-907563309b2e
+
+tasks:
+  - id: get_campaign
+    type: io.kestra.plugin.core.http.Request
+    uri: "https://api.instantly.ai/api/v2/campaigns/{{ inputs.campaign_id }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ secret('INSTANTLY_API_KEY') }}"
+    allowFailure: true
+
+  - id: show
+    type: io.kestra.plugin.core.log.Log
+    message: "CAMPAIGN_JSON {{ outputs.get_campaign.body | json }}"
