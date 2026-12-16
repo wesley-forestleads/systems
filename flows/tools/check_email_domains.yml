@@ -1,0 +1,169 @@
+id: check_email_domains
+namespace: forestleads.tools
+
+description: |
+  Checks whether the email domains on a list can still receive mail, with plain DNS lookups.
+  Free: no API, no credits. Nothing is sent to the domains and no websites are opened.
+
+  Give it a list_id (it takes each list member's main email from the Leads DB), or paste domains
+  or emails into `domains` (one per line or comma-separated), or both.
+
+  Each unique domain is looked up once (MX and A records, 12 at a time, failures retried), so 5,000 emails on
+  1,300 domains means 1,300 lookups. Statuses:
+    has_mx      the domain has a mail server: can receive email (MillionVerifier decides each inbox)
+    null_mx     the domain publishes "accepts no mail" (RFC 7505): drop
+    a_only      a website but no mail server: mail almost always bounces, likely drop
+    no_records  registered but no MX and no A record: drop
+    nxdomain    the domain does not exist anymore: drop
+    lookup_failed  DNS timed out or errored: unknown, check again later (do NOT treat as dead)
+
+  Read-only. It does not write to the Leads DB. The result is a CSV file (domain, emails, status, mx, a)
+  in the execution's Outputs tab, plus the counts per status as task outputs.
+  Built 2026-12-16 for Derek's list (list 84). Separate from the s1-s6 pipeline, which does not call it.
+
+inputs:
+  - id: list_id
+    type: INT
+    required: false
+    description: Leads DB list to check, for example 84. Leave empty to check only the pasted domains.
+
+  - id: domains
+    type: STRING
+    required: false
+    description: Extra domains or emails, one per line or comma-separated. Optional.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+
+tasks:
+  # Step 1. One row per unique email domain on the list, with how many emails sit on it.
+  # Uses each member's main email, the same pick as the list_people view.
+  - id: list_domains
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ inputs.list_id is not null }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: STORE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+    sql: |
+      WITH e AS (
+        SELECT DISTINCT ON (lm.contact_id) ce.email
+        FROM public.list_members lm
+        JOIN public.contact_emails ce ON ce.contact_id = lm.contact_id
+        WHERE lm.list_id = CAST(:list_id AS bigint)
+        ORDER BY lm.contact_id, ce.is_primary DESC NULLS LAST, ce.updated_at DESC
+      )
+      SELECT lower(split_part(email, '@', 2)) AS domain, count(*) AS emails
+      FROM e
+      WHERE email LIKE '%_@_%'
+      GROUP BY 1
+      ORDER BY 2 DESC
+
+  - id: list_domains_csv
+    type: io.kestra.plugin.serdes.csv.IonToCsv
+    runIf: "{{ inputs.list_id is not null }}"
+    from: "{{ outputs.list_domains.uri }}"
+
+  # Step 2. Look up every unique domain once, in parallel, and write the result CSV.
+  - id: dns_check
+    type: io.kestra.plugin.scripts.python.Script
+    timeout: PT20M
+    containerImage: python:3.13-slim
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+    dependencies:
+      - dnspython==2.7.0
+    inputFiles:
+      list_domains.csv: "{{ inputs.list_id is not null ? outputs.list_domains_csv.uri : '' }}"
+      pasted.txt: "{{ inputs.domains ?? '' }}"
+    outputFiles:
+      - domain_dns.csv
+    script: |
+      import csv, json, re, time
+      from collections import Counter, OrderedDict
+      from concurrent.futures import ThreadPoolExecutor
+      import dns.resolver, dns.exception
+
+      emails = OrderedDict()
+
+      def add(raw, n=1):
+          d = raw.strip().lower()
+          d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+          d = d.split("@")[-1].split("/")[0].split("?")[0].split(":")[0].strip(" .<>\"'")
+          if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d):
+              emails[d] = emails.get(d, 0) + n
+
+      with open("list_domains.csv", newline="", encoding="utf-8") as f:
+          for row in csv.DictReader(f):
+              add(row.get("domain") or "", int(row.get("emails") or 1))
+      with open("pasted.txt", encoding="utf-8") as f:
+          for part in re.split(r"[\s,;]+", f.read()):
+              if part:
+                  add(part)
+
+      r = dns.resolver.Resolver()
+      r.lifetime = 8
+      r.timeout = 4
+
+      # Only a clear answer counts. NXDOMAIN = the name does not exist; NoAnswer = it exists but has no
+      # record of that type. SERVFAIL (NoNameservers) and timeouts are retried and, if they keep failing,
+      # reported as lookup_failed, never as dead: under load Docker's DNS proxy drops some queries.
+      def records(name, rtype, tries=4):
+          for attempt in range(tries):
+              try:
+                  return "ok", [a.to_text() for a in r.resolve(name, rtype)]
+              except dns.resolver.NXDOMAIN:
+                  return "nxdomain", []
+              except dns.resolver.NoAnswer:
+                  return "none", []
+              except (dns.resolver.NoNameservers, dns.exception.Timeout, dns.exception.DNSException):
+                  time.sleep(0.5 * (attempt + 1))
+          return "failed", []
+
+      def check(d):
+          ms, mx = records(d, "MX")
+          if ms == "nxdomain":
+              return d, "nxdomain", "", ""
+          if ms == "failed":
+              return d, "lookup_failed", "", ""
+          hosts = [m.split()[-1].rstrip(".") for m in mx]
+          if hosts == [""]:
+              return d, "null_mx", "", ""
+          as_, a = records(d, "A")
+          if hosts:
+              return d, "has_mx", ";".join(sorted(hosts)), ";".join(a)
+          if as_ == "failed":
+              return d, "lookup_failed", "", ""
+          if a:
+              return d, "a_only", "", ";".join(a)
+          if as_ == "nxdomain":
+              return d, "nxdomain", "", ""
+          return d, "no_records", "", ""
+
+      with ThreadPoolExecutor(max_workers=12) as pool:
+          results = list(pool.map(check, list(emails)))
+      # Second, slower pass over anything that still failed.
+      results = [check(x[0]) if x[1] == "lookup_failed" else x for x in results]
+
+      order = ["nxdomain", "null_mx", "no_records", "a_only", "lookup_failed", "has_mx"]
+      results.sort(key=lambda x: (order.index(x[1]), -emails[x[0]], x[0]))
+      with open("domain_dns.csv", "w", newline="", encoding="utf-8") as f:
+          w = csv.writer(f)
+          w.writerow(["domain", "emails", "status", "mx", "a"])
+          for d, s, mx, a in results:
+              w.writerow([d, emails[d], s, mx, a])
+
+      dom = Counter(s for _, s, _, _ in results)
+      em = Counter()
+      for d, s, _, _ in results:
+          em[s] += emails[d]
+      out = {"domains_checked": len(results), "emails_covered": sum(emails.values())}
+      for s in order:
+          out["domains_" + s] = dom.get(s, 0)
+          out["emails_" + s] = em.get(s, 0)
+      for s in order:
+          print(f"{s:14} {dom.get(s, 0):6} domains {em.get(s, 0):7} emails")
+      print("::" + json.dumps({"outputs": out}) + "::")
