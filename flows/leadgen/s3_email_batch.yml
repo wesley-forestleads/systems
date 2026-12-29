@@ -75,6 +75,8 @@ tasks:
           LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
           WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = :bucket
             AND ec.icp_status = 'OK' AND ec.icp_fit = true AND ep.contact_id IS NULL
+            AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                            WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
         ) AS yes
       ),
       m AS (
@@ -184,17 +186,30 @@ tasks:
     format: CSV
     header: true
     sql: |
-      WITH batch_domains AS (
-        SELECT DISTINCT lower(btrim(ec.domain)) AS domain
+      WITH batch_contacts AS (
+        SELECT ct.id AS contact_id, lower(btrim(ec.domain)) AS domain
         FROM public.list_members lm
         JOIN public.contacts ct ON ct.id = lm.contact_id
         JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
         LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
         WHERE lm.list_id = {{ inputs.list_id }}
           AND lm.bucket = '{{ inputs.bucket | replace({"'": "''"}) }}'
-          AND ec.icp_status = 'OK' AND ec.icp_fit = true
-          AND (ep.contact_id IS NULL OR ({{ inputs.retry_errors ? 'true' : 'false' }} AND ep.email_status = 'ERROR') OR (ep.email_status IS NULL AND ep.email_retries > 0))
-        LIMIT 1000
+          AND ec.icp_status = 'OK'
+          AND ec.icp_fit = true
+          AND ({{ inputs.exclude_list_id }} <= 0 OR NOT EXISTS (
+            SELECT 1 FROM public.list_members x
+            WHERE x.list_id = {{ inputs.exclude_list_id }} AND x.contact_id = lm.contact_id
+          ))
+          AND (
+            ep.contact_id IS NULL
+            OR ({{ inputs.retry_errors ? 'true' : 'false' }} AND ep.email_status = 'ERROR')
+            OR (ep.email_status IS NULL AND ep.email_retries > 0)
+          )
+        ORDER BY ct.id
+        LIMIT {{ inputs.batch_size }}
+      ),
+      batch_domains AS (
+        SELECT DISTINCT domain FROM batch_contacts WHERE domain IS NOT NULL AND domain <> ''
       ),
       target_acct AS (
         SELECT account_id FROM public.lists WHERE id = {{ inputs.list_id }}

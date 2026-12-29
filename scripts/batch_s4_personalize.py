@@ -52,34 +52,97 @@ JOB B, target_icp and ai_variable_1 (coordinated with JOB A). Follow the TARGET 
 Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of the client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "an exact quote copied verbatim from the website text that supports x", "target_icp": "...", "ai_variable_1": "..."}. If type is none, x, client_name, client_kind and evidence are empty strings. target_icp and ai_variable_1 are ALWAYS filled (target_icp fallback: 'businesses'; ai_variable_1 fallback: 'services').
 
 TARGET ICP & SERVICE OFFERED INSTRUCTIONS (these go into the target_icp and ai_variable_1 fields of the JSON above, as plain strings, not as separate JSON objects):
+    CONTEXT:
+    Three parties exist in this workflow: the AGENCY (runs the campaign), the SENDER (the agency's client, who sends the outreach email), and the LEAD (the company being researched and emailed). As background only: the sender sells a done-for-you appointment-setting service to agencies like the lead, helping the lead get more customers. This describes the SENDER, not the lead. Do not assume the values you are looking for relate to the sender. Both values are always attributes of the LEAD. You are enriching ONE lead at a time using ONLY the lead's website text provided above (text already collected from the homepage and up to 5 inner pages of the lead's website). You cannot browse. Do not use outside knowledge and do not use LinkedIn.
+
     EXACT EMAIL FRAMES (verbatim, do not alter):
     [email body] If I could find you 15-25 <<TARGET_ICP>> ready to talk about <<SERVICE_OFFERED>> within the next 30 days, would you be open to a short conversation?
     [follow-up 1] If I focused purely on <<TARGET_ICP>> already actively looking for your <<SERVICE_OFFERED>>, would a short call make sense this week?
 
     COORDINATION WITH JOB A (CRITICAL):
     - When JOB A's type is "case_study": ANCHOR BOTH target_icp AND ai_variable_1 directly to the chosen case study so the opener and body read as one coherent email:
-      * target_icp = plural buyer/company type matching the client in that case study (2-4 words max, no commas; NEVER a single company name, NEVER singular).
-      * ai_variable_1 = the specific service delivered in that case study (2-4 words max, one core service or at most two short ones joined by "and", no commas).
-    - When JOB A's type is "achievement" or "none": Extract the sharpest, most specific target_icp (plural, 2-4 words max, no commas) and ai_variable_1 (core service, 2-4 words max, no commas) from the website overall.
-    - EXPLICITLY BANNED vague filler nouns in ai_variable_1: NEVER use 'solutions', 'solution', 'system', 'systems', 'operating system', 'action plans', 'action plan', 'customer acquisition', bare 'services', 'growth', 'success', or 'results'."""
+      * target_icp = plural buyer/company type matching the client in that case study (2-4 words max, no commas; the more specific the better, e.g., "home service companies", "regional healthcare systems", "B2B SaaS brands", "local law firms", "commercial paving contractors", "airport parking operators" -- NEVER a single company name, NEVER singular).
+      * ai_variable_1 = the specific service delivered in that case study (2-4 words max, one core service or at most two short ones joined by "and" -- NEVER a 3-item comma list, no commas, e.g., "local SEO services", "paid search management", "brand and web design").
+    - When JOB A's type is "achievement" or "none": Extract the sharpest, most specific target_icp (who the lead wants to work with, plural, 2-4 words max) and ai_variable_1 (the core service the lead sells, 2-4 words max) from the website overall. Only fall back to broader terms (e.g., "B2B companies", "growing businesses") when the lead's site genuinely serves everyone broadly.
+
+    RULES FOR target_icp (fills <<TARGET_ICP>>):
+    - MUST be a plural buyer/company type, 2-4 words max (never singular, never a specific client company name, NO comma-separated lists, never a person's job title alone like "CEOs" unless paired with company type; company types like "B2B SaaS brands" or "manufacturing companies" are preferred).
+    - Bare phrase: NO leading article ('a' / 'an' / 'the'), NO trailing punctuation, NO quotes, NO markers, NO commas.
+    - Use natural casing: keep acronyms capitalized (e.g. 'B2B', 'SaaS', 'HVAC', 'CPG'); keep ordinary nouns lowercase.
+    - Do NOT repeat fixed words touching the blank ('15-25', 'ready', 'purely', 'on', 'already').
+    - FALLBACK: if genuinely unknown or nothing passes the frame check, output 'businesses'.
+
+    RULES FOR ai_variable_1 (fills <<SERVICE_OFFERED>>):
+    - Bare phrase naming the specific service or offering the lead sells (the service delivered in the case study when type is "case_study", or the lead's core service overall otherwise).
+    - MUST be 2-4 words max: one core service, or at most two short ones joined by "and" -- NEVER a comma-separated list (no commas at all).
+    - NO leading article ('a' / 'an' / 'the'), NO trailing punctuation, NO quotes, NO markers.
+    - EXPLICITLY BANNED vague filler nouns: NEVER use 'solutions', 'solution', 'system', 'systems', 'operating system', 'action plans', 'action plan', 'customer acquisition', bare 'services', 'growth', 'success', or 'results'. Always name the concrete service (e.g., 'local SEO services', 'brand and web design', 'paid search management', 'content marketing', 'website development').
+    - Use natural casing: keep acronyms and brand names capitalized (e.g. 'SEO', 'PPC', 'HVAC', 'SaaS'); keep ordinary nouns lowercase.
+    - Must read naturally after 'talk about' AND after 'looking for your' (e.g., 'local SEO services', 'brand and web design', 'paid search campaigns').
+    - FALLBACK: only if genuinely nothing concrete exists on the site, output 'services'.
+
+    SILENT GRAMMAR & COHERENCE CHECK:
+    Plug BOTH target_icp into <<TARGET_ICP>> AND ai_variable_1 into <<SERVICE_OFFERED>> in BOTH sentences above and read them aloud:
+    1. "If I could find you 15-25 <target_icp> ready to talk about <ai_variable_1> within the next 30 days, would you be open to a short conversation?"
+    2. "If I focused purely on <target_icp> already actively looking for your <ai_variable_1>, would a short call make sense this week?"
+    Both sentences must be natural, grammatical, specific English, and if type is "case_study", both must clearly match the client type and work done in x. Revise until both pass cleanly."""
 
 INSTRUCTIONS_ELECTRICAL = """Task: from the website text above, return ONE JSON object with two jobs.
 
 JOB A, an opener fragment. Write ONE short fragment for a cold email opener "I saw you ___, impressive." about the company named above, using ONLY the website text above. You cannot browse. Do not use outside knowledge.
 
 Priority:
-1. "case_study": the best case study or testimonial where the company achieved a concrete result for a client that is a named company or brand (never a person, never a placeholder such as XYZ Corp, Acme, Client A, Company X, never an unnamed "a health clinic" or "an eCommerce brand"). Skip any case study without a concrete result or deliverable.
+1. "case_study": the best case study or testimonial where the company achieved a concrete result for a client that is a named company or brand (never a person, never a placeholder such as XYZ Corp, Acme, Client A, Company X, never an unnamed "a health clinic" or "an eCommerce brand"). A person who gives a testimonial is NOT the client: use the company or brand they represent, and if the text names only the person, skip it. If an item has no named company or brand, skip it and move on to the next best case study, then achievement, then none.
+Skip any case study without a concrete result or deliverable.
 2. else "achievement": the best concrete achievement of the company itself (a named award, a named notable client or brand they work with, a measurable result, a scale figure). Not years in business, founding story, founder background, degrees, services offered, free offers or generic claims.
 3. else "none".
 
-Rules for x: ONLY the fragment that completes "I saw you ___, impressive." Start with a lowercase past-tense verb (examples: "completed the switchgear upgrade for Memorial Hospital", "won the 2024 ABC Excellence in Construction Award"). No leading "I saw you", no trailing ", impressive.", no quotes. Keep x short so "I saw you " + x + ", impressive." is at most 110 characters for case_study and 120 for achievement. Copy every number verbatim.
+Rules for x: ONLY the fragment that completes "I saw you ___, impressive." Start with a lowercase past-tense verb (examples: "completed the switchgear upgrade for Memorial Hospital", "won the 2024 ABC Excellence in Construction Award"). No leading "I saw you", no trailing ", impressive.", no quotes. Keep x short so the whole sentence "I saw you " + x + ", impressive." is at most 110 characters for case_study (x at most 85 characters) and at most 120 for achievement (x at most 95 characters). Be terse. Copy every number exactly as written on the site (same digits, same commas, same symbols). Never round, shorten or abbreviate a number (no "215M" for "215,608,479"). If you cannot fit the number, pick another fact. Use no em dashes. Name the client the way the site does.
 
-JOB B, ai_variable_1. Produce ONE bare phrase (2-5 words, no leading article, no trailing punctuation, no commas) naming the specific commercial electrical service or project scope the lead sells, fitting both sentences verbatim:
-[email body] If I could book your team 15-25 site walkthroughs or scope calls with facility managers, property managers, and plant managers needing <<FILL_THIS>> in the next 30 days, would you be open to a quick chat?
-[follow-up 1] If I focused strictly on owner-direct facility and plant managers actively pricing <<FILL_THIS>>, would a short call make sense this week?
-Fallback if unknown: 'commercial electrical work'.
+JOB B, ai_variable_1. Follow the VARIABLE 1 INSTRUCTIONS below exactly, independent of job A. The "lead" is the company named above.
 
-Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "exact quote copied verbatim from the website text supporting x", "ai_variable_1": "..."}."""
+Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of the client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "an exact quote copied verbatim from the website text that supports x", "ai_variable_1": "..."}. If type is none, x, client_name, client_kind and evidence are empty strings. ai_variable_1 is always filled (the phrase, or 'commercial electrical work').
+
+VARIABLE 1 INSTRUCTIONS (the output goes in the ai_variable_1 field of the JSON above, as a plain string, not as a separate JSON object):
+    CONTEXT:
+    Three parties exist in this workflow: the AGENCY (runs the campaign), the SENDER (the agency's client, who sends the outreach email), and the LEAD (the company being researched and emailed). As background only: the sender sells a done-for-you outbound appointment-setting service to commercial electrical contractors like the lead, helping them book site walkthroughs and scope calls with facility, property, and plant managers. This describes the SENDER, not the lead. Do not assume the value you are looking for relates to the sender. The value you must find is always an attribute of the LEAD. You are enriching ONE lead at a time using ONLY the lead's website text provided above (text already collected from the homepage and up to 5 inner pages of the lead's website). You cannot browse. Do not use outside knowledge and do not use LinkedIn.
+
+    OBJECTIVE:
+    Produce ONE bare phrase naming the specific service or offering that the lead itself sells. This phrase will be pasted verbatim into the token <<FILL_THIS>> inside fixed outreach sentences, and the surrounding wording will never be edited. Your phrase must read as natural, grammatical, lead-specific English in every sentence below once inserted.
+
+    INSTRUCTIONS:
+    The exact sentences your answer will be inserted into (verbatim, do not alter):
+    [email body] If I could book your team 15-25 site walkthroughs or scope calls with facility managers, property managers, and plant managers needing <<FILL_THIS>> in the next 30 days, would you be open to a quick chat?
+    [follow-up 1] If I focused strictly on owner-direct facility and plant managers actively pricing <<FILL_THIS>>, would a short call make sense this week?
+
+    MARKER MEANING:
+    <<FILL_THIS>> is the ONE spot where your answer goes. You output ONLY the bare phrase that belongs there -- never the full sentence, never the marker itself.
+
+    STEP 1 -- CATEGORY CHECK (silent):
+    Two clues fix the category: (a) the HEAD NOUN behind this field is 'service' -- the lead's own service or offering; (b) the words touching <<FILL_THIS>> in the sentences above: 'needing <<FILL_THIS>>' and 'actively pricing <<FILL_THIS>>' (both confirm the blank is a specific commercial electrical service or project scope the lead sells and prices).
+
+    STEP 2 -- RESEARCH:
+    Read the lead's website text provided above to identify the specific service(s) the lead sells -- look for named service lines, specializations, or offerings, not just a generic industry label. Pick the most specific, lead-particular service description available.
+
+    STEP 3 -- FORM THE CANDIDATE as a bare phrase (no leading article, no trailing punctuation).
+
+    STEP 4 -- GRAMMAR FIT TEST (silent): Replace <<FILL_THIS>> with the candidate in EVERY sentence above and read each full sentence. It must be natural, grammatical English: correct singular/plural agreement, no doubled or missing article, correct fit after 'needing' and after 'pricing', natural casing. The candidate must NOT repeat any fixed word already touching the blank. If it fails in even one sentence, revise until it passes in all.
+
+    STEP 5 -- LOGIC CHECK (silent): Plug the candidate into each sentence and confirm it makes sense, not just reads grammatically. The blank must be a service/offering the lead sells -- not who the lead serves, not an internal metric, not a vague abstraction.
+
+    STEP 6 -- SPECIFICITY TEST (silent): Reject vague marketing abstractions ('growth', 'success', 'solutions', 'results') and anything that would read identically for every lead in the campaign. Pick the concrete, lead-specific service the frame calls for.
+
+    EXAMPLES (BAD -> GOOD):
+    1. Lead: a commercial roofing company. BAD: 'roofing' -- fails because it reads like raw material rather than a service scope. GOOD: 'commercial roofing upgrades'.
+    2. Lead: a fleet logistics company. BAD: 'growth' -- too generic, a vague marketing abstraction. GOOD: 'fleet maintenance services'.
+    3. Lead: an industrial electrical contractor. BAD: 'qualified managers' -- names who the lead serves, not what it sells. GOOD: 'switchgear and panel upgrades'.
+    4. Lead: a commercial lighting contractor. BAD: 'electricity' -- vague noun, not a bid scope. GOOD: 'LED lighting retrofits'.
+
+    OUTPUT RULES:
+    - The ai_variable_1 must be a bare phrase with NO leading article ('a' / 'an' / 'the') and NO trailing punctuation.
+    - Use natural casing: keep acronyms and brand names capitalized (e.g. 'LED', 'HVAC', 'EV', 'PLC'); keep ordinary nouns lowercase.
+    - FALLBACK: if the value genuinely cannot be found from the website text provided above, or if no candidate passes both the GRAMMAR FIT TEST and the LOGIC CHECK, output the fallback phrase 'commercial electrical work'.
+    - Put the value in the ai_variable_1 field of the single JSON object described above. Do not output a second JSON object."""
 
 QUOTES = {'"', "'", "`", "\u201c", "\u201d", "\u2018", "\u2019"}
 BANNED_PATTERNS = [
@@ -249,8 +312,8 @@ def weak_variable1_reason(cand: str, electrical: bool = False) -> str:
         return "empty"
     if is_banned(cand):
         return "banned placeholder"
-    if not electrical and cand.lower() == "services":
-        return "bare generic services"
+    if cand.lower() in ("services", "growth", "success", "results", "solutions", "solution"):
+        return "bare generic filler"
     if "," in cand:
         return "contains comma list"
     if "<<" in cand:
@@ -388,12 +451,49 @@ def parse_completion_json(code: int | None, body: dict | None) -> tuple[dict | N
     return obj, cleaned, ""
 
 
+async def _post_deepseek(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    payload: dict,
+    sem: asyncio.Semaphore,
+    retry_delay_s: float = 1.5,
+) -> tuple[int | None, dict | None, str | None]:
+    last_code: int | None = None
+    last_body: dict | None = None
+    last_exc: str | None = None
+    async with sem:
+        for attempt in range(2):
+            try:
+                resp = await client.post(DEEPSEEK_URL, headers=headers, json=payload)
+                last_code = resp.status_code
+                last_exc = None
+                if resp.content:
+                    try:
+                        parsed = resp.json()
+                        last_body = parsed if isinstance(parsed, dict) else {"raw": str(parsed)[:300]}
+                    except Exception:
+                        last_body = {"error": {"message": resp.text[:300]}}
+                else:
+                    last_body = None
+                if last_code not in (429, 500, 502, 503, 504) or attempt == 1:
+                    break
+            except Exception as e:
+                last_code = None
+                last_body = None
+                last_exc = repr(e)
+                if attempt == 1:
+                    break
+            await asyncio.sleep(retry_delay_s)
+    return last_code, last_body, last_exc
+
+
 async def personalize_one_company(
     item: dict,
     client: httpx.AsyncClient,
     deepseek_api_key: str,
     profile: str,
     sem: asyncio.Semaphore,
+    retry_delay_s: float = 1.5,
 ) -> dict:
     started = now_iso()
     cid = item["company_id"]
@@ -402,6 +502,7 @@ async def personalize_one_company(
     site_text = str(item.get("site_text") or "")
     electrical = profile == "personalize_one_call_electrical"
     instructions = INSTRUCTIONS_ELECTRICAL if electrical else INSTRUCTIONS_AGENCY
+    fallback_v1 = "commercial electrical work" if electrical else "services"
 
     def err_row(msg: str, in_t: int = 0, out_t: int = 0, cost: float = 0.0) -> dict:
         return {
@@ -428,24 +529,22 @@ async def personalize_one_company(
     user_msg_1 = f"Company = {company}\nWebsite: {domain}\n\nWEBSITE TEXT:\n{site_text}\n\n=====\n{instructions}"
     headers = {"Authorization": f"Bearer {deepseek_api_key}", "Content-Type": "application/json"}
 
-    async with sem:
-        try:
-            r1 = await client.post(
-                DEEPSEEK_URL,
-                headers=headers,
-                json={
-                    "model": DEEPSEEK_MODEL,
-                    "temperature": 0.2,
-                    "max_tokens": 500,
-                    "thinking": {"type": "disabled"},
-                    "response_format": {"type": "json_object"},
-                    "messages": [{"role": "user", "content": user_msg_1}],
-                },
-            )
-            code1 = r1.status_code
-            body1 = r1.json() if r1.content else None
-        except Exception as e:
-            return err_row(f"call exception: {e!r}")
+    code1, body1, exc1 = await _post_deepseek(
+        client,
+        headers,
+        {
+            "model": DEEPSEEK_MODEL,
+            "temperature": 0.2,
+            "max_tokens": 500,
+            "thinking": {"type": "disabled"},
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": user_msg_1}],
+        },
+        sem,
+        retry_delay_s=retry_delay_s,
+    )
+    if exc1 is not None:
+        return err_row(f"call exception: {exc1}")
 
     in1, out1, cost1 = usage_cost(body1)
     o1, raw1, parse_err1 = parse_completion_json(code1, body1)
@@ -458,7 +557,7 @@ async def personalize_one_company(
     p1_cs = sc1["line"] if (sc1["why"] == "" and sc1["type"] == "case_study") else ""
     p1_ach = sc1["line"] if (sc1["why"] == "" and sc1["type"] == "achievement") else ""
     p1_icp = None if electrical else (sc1["icpCand"] if sc1["icpWhy"] == "" else "businesses")
-    p1_v1 = sc1["v1Cand"] if sc1["v1Why"] == "" else "services"
+    p1_v1 = sc1["v1Cand"] if sc1["v1Why"] == "" else fallback_v1
 
     if electrical:
         err_note = f"line check: {sc1['why']}" if (sc1["why"] and sc1["why"] != "model said none") else ""
@@ -515,28 +614,26 @@ async def personalize_one_company(
         "ai_variable_1 MUST be 2-4 words max (concrete service, no commas, never bare 'services', 'solutions', 'system(s)', "
         "'operating system', 'action plans', or 'customer acquisition'). Return ONLY the same JSON format."
     )
-    async with sem:
-        try:
-            r2 = await client.post(
-                DEEPSEEK_URL,
-                headers=headers,
-                json={
-                    "model": DEEPSEEK_MODEL,
-                    "temperature": 0.2,
-                    "max_tokens": 500,
-                    "thinking": {"type": "disabled"},
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "user", "content": user_msg_1},
-                        {"role": "assistant", "content": raw1},
-                        {"role": "user", "content": retry_prompt},
-                    ],
-                },
-            )
-            code2 = r2.status_code
-            body2 = r2.json() if r2.content else None
-        except Exception as e:
-            return err_row(f"pass1 rejected: {reject_reason}; retry exception: {e!r}", in1, out1, cost1)
+    code2, body2, exc2 = await _post_deepseek(
+        client,
+        headers,
+        {
+            "model": DEEPSEEK_MODEL,
+            "temperature": 0.2,
+            "max_tokens": 500,
+            "thinking": {"type": "disabled"},
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "user", "content": user_msg_1},
+                {"role": "assistant", "content": raw1},
+                {"role": "user", "content": retry_prompt},
+            ],
+        },
+        sem,
+        retry_delay_s=retry_delay_s,
+    )
+    if exc2 is not None:
+        return err_row(f"pass1 rejected: {reject_reason}; retry exception: {exc2}", in1, out1, cost1)
 
     in2, out2, cost2 = usage_cost(body2)
     tot_in = in1 + in2
@@ -613,6 +710,7 @@ async def process_personalize_batch(
     deepseek_api_key: str,
     profile: str = "personalize_one_call",
     concurrency: int = 16,
+    retry_delay_s: float = 1.5,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict]:
     if profile not in ("personalize_one_call", "personalize_one_call_electrical"):
@@ -621,7 +719,7 @@ async def process_personalize_batch(
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), transport=transport) as client:
         return list(
             await asyncio.gather(
-                *(personalize_one_company(c, client, deepseek_api_key, profile, sem) for c in companies)
+                *(personalize_one_company(c, client, deepseek_api_key, profile, sem, retry_delay_s=retry_delay_s) for c in companies)
             )
         )
 

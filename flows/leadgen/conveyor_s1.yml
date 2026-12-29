@@ -135,9 +135,10 @@ tasks:
             parameters:
               list_id: "{{ fromJson(item.value).list_id }}"
               allowed: "{{ outputs.size.row.allowed }}"
+              stage_ok: "{{ (outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING' }}"
             sql: |
               UPDATE public.enrich_conveyor SET
-                idle_s1 = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s1 + 1 ELSE 0 END,
+                idle_s1 = CASE WHEN CAST(:allowed AS integer) = 0 OR NOT CAST(:stage_ok AS boolean) THEN idle_s1 + 1 ELSE 0 END,
                 updated_at = now()
               WHERE list_id = CAST(:list_id AS bigint)
 
@@ -145,7 +146,7 @@ tasks:
             type: io.kestra.plugin.core.flow.Subflow
             namespace: forestleads.leadgen
             flowId: conveyor_s1b
-            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 }}"
+            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 and ((outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING') }}"
             wait: false
             transmitFailed: false
             allowFailure: true
@@ -154,7 +155,7 @@ tasks:
             type: io.kestra.plugin.core.flow.Subflow
             namespace: forestleads.leadgen
             flowId: conveyor_s2
-            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 }}"
+            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 and ((outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING') }}"
             wait: false
             transmitFailed: false
             allowFailure: true
@@ -163,7 +164,7 @@ tasks:
             type: io.kestra.plugin.core.flow.Subflow
             namespace: forestleads.leadgen
             flowId: conveyor_s3
-            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 }}"
+            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 and ((outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING') }}"
             wait: false
             transmitFailed: false
             allowFailure: true

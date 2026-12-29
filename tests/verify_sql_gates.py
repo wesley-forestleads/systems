@@ -145,11 +145,14 @@ def check_hygiene() -> None:
         "list_members_list_bucket_contact_idx",
         "suppression_lower_email_idx",
         "suppression_lower_domain_idx",
+        "contact_emails_domain_lower_idx",
+        "enrich_people_final_domain_lower_idx",
     }
     rows = psql_json(
         "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
         "AND indexname IN ('enrich_people_final_email_lower_idx','list_members_list_bucket_contact_idx',"
-        "'suppression_lower_email_idx','suppression_lower_domain_idx')"
+        "'suppression_lower_email_idx','suppression_lower_domain_idx',"
+        "'contact_emails_domain_lower_idx','enrich_people_final_domain_lower_idx')"
     )
     found = {r["indexname"] for r in rows}
     missing = sorted(expected_indexes - found)

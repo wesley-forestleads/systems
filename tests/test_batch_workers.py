@@ -312,6 +312,7 @@ def test_s4_async_2pass_parity():
             deepseek_api_key="test-ds",
             profile="personalize_one_call",
             concurrency=1,
+            retry_delay_s=0.01,
             transport=httpx.MockTransport(handler),
         )
     )
@@ -327,3 +328,181 @@ def test_s4_async_2pass_parity():
     # Company 2: Pass 2 HTTP 429 -> ERROR for conveyor retry
     assert by_id[2]["pers_status"] == "ERROR"
     assert "429" in by_id[2]["pers_error"]
+
+
+def test_review_finding_1_5_7_s3_sql_and_indexes():
+    s3_batch_yml = (REPO_ROOT / "flows" / "leadgen" / "s3_email_batch.yml").read_text(encoding="utf-8")
+    s3_people_yml = (REPO_ROOT / "flows" / "leadgen" / "s3_email_people.yml").read_text(encoding="utf-8")
+    sql_011 = (REPO_ROOT / "sql" / "011_indexes_and_hygiene.sql").read_text(encoding="utf-8")
+
+    # Finding #1: export_taken must mirror export_contacts (ORDER BY ct.id, LIMIT inputs.batch_size, exclude_list_id), never LIMIT 1000
+    assert "LIMIT 1000" not in s3_batch_yml
+    taken_section = s3_batch_yml.split("id: export_taken", 1)[1].split("id: run_batch", 1)[0]
+    assert "ORDER BY ct.id" in taken_section
+    assert "LIMIT {{ inputs.batch_size }}" in taken_section
+    assert "exclude_list_id" in taken_section
+
+    # Finding #5: dedupe_people need_check in both s3 flows must filter exclude_list_id
+    for label, txt in (("s3_email_batch", s3_batch_yml), ("s3_email_people", s3_people_yml)):
+        need_section = txt.split("need_check AS (", 1)[1].split("),", 1)[0]
+        assert ":exclude_list_id" in need_section, f"{label} need_check missing exclude_list_id filter"
+
+    # Finding #7: split_part domain indexes on contact_emails and enrich_people
+    assert "contact_emails_domain_lower_idx" in sql_011
+    assert "enrich_people_final_domain_lower_idx" in sql_011
+
+
+def test_review_finding_2_bouncer_timeout_never_double_bills_sync():
+    sync_calls: list[str] = []
+    dl_attempts = 0
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://api.usebouncer.com/v1.1/email/verify/batch" and request.method == "POST":
+            return httpx.Response(200, json={"batchId": "batch-slow", "status": "queued"})
+        if url == "https://api.usebouncer.com/v1.1/email/verify/batch/batch-slow":
+            return httpx.Response(200, json={"batchId": "batch-slow", "status": "processing"})
+        if url.startswith("https://api.usebouncer.com/v1.1/email/verify?"):
+            sync_calls.append(request.url.params["email"])
+            return httpx.Response(200, json={"email": request.url.params["email"], "status": "deliverable"})
+        raise AssertionError(f"Unexpected call: {url}")
+
+    contacts = [
+        {
+            "contact_id": i,
+            "company_id": 100,
+            "first_name": f"P{i}",
+            "last_name": "Test",
+            "full_name": f"P{i} Test",
+            "domain": "slow.example",
+            "linkedin_url": "",
+            "apollo_email": f"p{i}@slow.example",
+        }
+        for i in range(1, 12)
+    ]
+    res_timeout = asyncio.run(
+        s3w.process_email_batch(
+            contacts=contacts,
+            taken_registry={},
+            bouncer_api_key="k",
+            trykitt_api_key="t",
+            concurrency=4,
+            min_batch_size=10,
+            poll_interval_s=0.005,
+            max_poll_s=0.03,
+            transport=httpx.MockTransport(slow_handler),
+        )
+    )
+    assert sync_calls == [], f"Slow batch must NEVER fall back to paid sync calls: {sync_calls}"
+    assert all(r["email_status"] == "ERROR" for r in res_timeout)
+
+    # Also test transient 502 on /download retries cleanly without sync fallback
+    def flaky_dl_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dl_attempts
+        url = str(request.url)
+        if url == "https://api.usebouncer.com/v1.1/email/verify/batch" and request.method == "POST":
+            return httpx.Response(200, json={"batchId": "batch-dl", "status": "queued"})
+        if url == "https://api.usebouncer.com/v1.1/email/verify/batch/batch-dl":
+            return httpx.Response(200, json={"batchId": "batch-dl", "status": "completed"})
+        if url.startswith("https://api.usebouncer.com/v1.1/email/verify/batch/batch-dl/download"):
+            dl_attempts += 1
+            if dl_attempts == 1:
+                return httpx.Response(502, text="<html>502 Bad Gateway</html>")
+            return httpx.Response(200, json=[
+                {"email": f"p{i}@slow.example", "status": "deliverable", "reason": "accepted_email", "domain": {"acceptAll": "no"}}
+                for i in range(1, 12)
+            ])
+        if url.startswith("https://api.usebouncer.com/v1.1/email/verify?"):
+            sync_calls.append(request.url.params["email"])
+            return httpx.Response(200, json={"status": "deliverable"})
+        raise AssertionError(f"Unexpected call: {url}")
+
+    res_dl = asyncio.run(
+        s3w.process_email_batch(
+            contacts=contacts,
+            taken_registry={},
+            bouncer_api_key="k",
+            trykitt_api_key="t",
+            concurrency=4,
+            min_batch_size=10,
+            poll_interval_s=0.005,
+            transport=httpx.MockTransport(flaky_dl_handler),
+        )
+    )
+    assert dl_attempts == 2
+    assert sync_calls == []
+    assert all(r["email_status"] == "OK" for r in res_dl)
+
+
+def test_review_finding_3_6_conveyor_loop_abort_and_control_preserve():
+    for stage in ("conveyor_s1.yml", "conveyor_s1b.yml", "conveyor_s2.yml", "conveyor_s3.yml", "conveyor_s4.yml"):
+        txt = (REPO_ROOT / "flows" / "leadgen" / stage).read_text(encoding="utf-8")
+        assert "outputs.run_stage.state" in txt, f"{stage} must guard LoopUntil / nudges on outputs.run_stage.state"
+
+    ctrl = (REPO_ROOT / "flows" / "leadgen" / "conveyor_control.yml").read_text(encoding="utf-8")
+    on_conflict = ctrl.split("ON CONFLICT (list_id) DO UPDATE SET", 1)[1].split("started_at =", 1)[0]
+    assert "enrich_conveyor.icp_tool_flow_id" in on_conflict, "conveyor_control must preserve existing icp_tool_flow_id when blank"
+    assert "enrich_conveyor.exclude_list_id" in on_conflict, "conveyor_control must preserve existing exclude_list_id when -1"
+
+
+def test_review_finding_4_s4_full_prompts_html502_retry_and_electrical_fallback():
+    assert "SILENT GRAMMAR & COHERENCE CHECK" in s4w.INSTRUCTIONS_AGENCY
+    assert "CONTEXT:" in s4w.INSTRUCTIONS_AGENCY
+    assert "STEP 1 -- CATEGORY CHECK" in s4w.INSTRUCTIONS_ELECTRICAL
+    assert "EXAMPLES (BAD -> GOOD)" in s4w.INSTRUCTIONS_ELECTRICAL
+
+    attempts = {"c1": 0, "c2": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msg = body["messages"][0]["content"]
+        if "Company = FlakyElec" in msg:
+            attempts["c1"] += 1
+            if attempts["c1"] == 1:
+                return httpx.Response(502, content=b"<html>502 Bad Gateway</html>", headers={"content-type": "text/html"})
+            obj = {
+                "type": "achievement",
+                "x": "won the 2024 ABC Excellence in Construction Award",
+                "client_name": "",
+                "client_kind": "",
+                "evidence": "won the 2024 ABC Excellence in Construction Award",
+                "ai_variable_1": "growth",  # vague -> must fall back to 'commercial electrical work'
+            }
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(obj)}}],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 40},
+            })
+        attempts["c2"] += 1
+        return httpx.Response(502, content=b"<html>502 Bad Gateway</html>", headers={"content-type": "text/html"})
+
+    companies = [
+        {
+            "company_id": 10,
+            "domain": "flakyelec.example",
+            "company": "FlakyElec",
+            "site_text": "FlakyElec won the 2024 ABC Excellence in Construction Award for industrial switchgear.",
+        },
+        {
+            "company_id": 20,
+            "domain": "deadelec.example",
+            "company": "DeadElec",
+            "site_text": "Commercial electrical contracting.",
+        },
+    ]
+    res = asyncio.run(
+        s4w.process_personalize_batch(
+            companies=companies,
+            deepseek_api_key="test-ds",
+            profile="personalize_one_call_electrical",
+            concurrency=2,
+            retry_delay_s=0.01,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    by_id = {r["company_id"]: r for r in res}
+    assert attempts["c1"] == 2
+    assert by_id[10]["pers_status"] == "OK"
+    assert by_id[10]["variable_1"] == "commercial electrical work"
+    assert attempts["c2"] == 2
+    assert by_id[20]["pers_status"] == "ERROR"
+    assert "502" in (by_id[20]["pers_error"] or "")

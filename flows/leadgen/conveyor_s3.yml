@@ -152,9 +152,10 @@ tasks:
               list_id: "{{ fromJson(item.value).list_id }}"
               allowed: "{{ outputs.size.row.allowed }}"
               cap_hit: "{{ outputs.size.row.cap_hit }}"
+              stage_ok: "{{ (outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING' }}"
             sql: |
               UPDATE public.enrich_conveyor SET
-                idle_s3 = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s3 + 1 ELSE 0 END,
+                idle_s3 = CASE WHEN CAST(:allowed AS integer) = 0 OR NOT CAST(:stage_ok AS boolean) THEN idle_s3 + 1 ELSE 0 END,
                 stop_reason = CASE
                   WHEN NOT CAST(:cap_hit AS boolean) THEN
                     NULLIF(btrim(regexp_replace(COALESCE(stop_reason, ''), '(^|\s*;\s*)email cap reached', '', 'g'), ' ;'), '')
@@ -169,7 +170,7 @@ tasks:
             type: io.kestra.plugin.core.flow.Subflow
             namespace: forestleads.leadgen
             flowId: conveyor_s4
-            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 }}"
+            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 and ((outputs.run_stage.state ?? 'SUCCESS') == 'SUCCESS' or (outputs.run_stage.state ?? 'SUCCESS') == 'WARNING') }}"
             wait: false
             transmitFailed: false
             allowFailure: true

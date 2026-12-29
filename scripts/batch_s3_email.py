@@ -120,7 +120,8 @@ async def verify_emails_bouncer(
     bouncer_api_key: str,
     sync_concurrency: int = 16,
     min_batch_size: int = 10,
-    poll_interval_s: float = 1.5,
+    poll_interval_s: float = 3.0,
+    max_poll_s: float = 360.0,
 ) -> dict[str, dict]:
     unique_emails = sorted({e.strip().lower() for e in emails if e and e.strip()})
     if not unique_emails:
@@ -167,9 +168,11 @@ async def verify_emails_bouncer(
             await verify_sync_subset(chunk)
             continue
 
-        # Poll batch completion
+        # Poll batch completion — NEVER re-submit an in-flight batch via sync (avoids double-charging credits).
         completed = False
-        for _ in range(int(max(10, 180 / max(0.01, poll_interval_s)))):
+        terminal_aborted = False
+        max_iters = max(2, int(max_poll_s / max(0.001, poll_interval_s)))
+        for _ in range(max_iters):
             try:
                 r_stat = await client.get(f"{BOUNCER_BATCH_URL}/{batch_id}", headers={"x-api-key": bouncer_api_key})
                 if r_stat.status_code == 200:
@@ -178,33 +181,49 @@ async def verify_emails_bouncer(
                         completed = True
                         break
                     if st in ("failed", "cancelled", "deleted"):
+                        terminal_aborted = True
                         break
             except Exception:
                 pass
             await asyncio.sleep(poll_interval_s)
 
         if not completed:
-            await verify_sync_subset(chunk)
+            if terminal_aborted:
+                await verify_sync_subset(chunk)
+            else:
+                for em in chunk:
+                    results[em] = {"ok": False, "status": "", "reason": f"batch {batch_id} poll timeout", "accept_all": False}
             continue
 
-        try:
-            r_dl = await client.get(
-                f"{BOUNCER_BATCH_URL}/{batch_id}/download",
-                headers={"x-api-key": bouncer_api_key},
-                params={"download": "all"},
-            )
-            if r_dl.status_code == 200 and isinstance(r_dl.json(), list):
-                for item in r_dl.json():
-                    em_key = str((item or {}).get("email") or "").strip().lower()
-                    if em_key:
-                        results[em_key] = parse_bouncer_item(item)
-                missing = [em for em in chunk if em not in results]
-                if missing:
-                    await verify_sync_subset(missing)
-            else:
-                await verify_sync_subset(chunk)
-        except Exception:
-            await verify_sync_subset(chunk)
+        dl_ok = False
+        for attempt in range(3):
+            try:
+                r_dl = await client.get(
+                    f"{BOUNCER_BATCH_URL}/{batch_id}/download",
+                    headers={"x-api-key": bouncer_api_key},
+                    params={"download": "all"},
+                )
+                if r_dl.status_code == 200:
+                    dl_items = r_dl.json()
+                    if isinstance(dl_items, list):
+                        for item in dl_items:
+                            em_key = str((item or {}).get("email") or "").strip().lower()
+                            if em_key:
+                                results[em_key] = parse_bouncer_item(item)
+                        missing = [em for em in chunk if em not in results]
+                        if missing:
+                            await verify_sync_subset(missing)
+                        dl_ok = True
+                        break
+            except Exception:
+                pass
+            if attempt < 2:
+                await asyncio.sleep(min(2.0, max(0.01, poll_interval_s)))
+
+        if not dl_ok:
+            for em in chunk:
+                if em not in results:
+                    results[em] = {"ok": False, "status": "", "reason": f"batch {batch_id} download failed", "accept_all": False}
 
     return results
 
@@ -260,7 +279,8 @@ async def process_email_batch(
     trykitt_api_key: str,
     concurrency: int = 16,
     min_batch_size: int = 10,
-    poll_interval_s: float = 1.5,
+    poll_interval_s: float = 3.0,
+    max_poll_s: float = 360.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict]:
     started_ts = now_iso()
@@ -278,6 +298,7 @@ async def process_email_batch(
             sync_concurrency=concurrency,
             min_batch_size=min_batch_size,
             poll_interval_s=poll_interval_s,
+            max_poll_s=max_poll_s,
         )
         trykitt_tasks = asyncio.gather(
             *(find_trykitt_one(c, client, trykitt_api_key, tk_sem) for c in non_apollo_contacts)
@@ -323,6 +344,7 @@ async def process_email_batch(
             sync_concurrency=concurrency,
             min_batch_size=min_batch_size,
             poll_interval_s=poll_interval_s,
+            max_poll_s=max_poll_s,
         )
 
     finished_ts = now_iso()

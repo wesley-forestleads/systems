@@ -20,3 +20,11 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS suppression_lower_email_idx
 CREATE INDEX CONCURRENTLY IF NOT EXISTS suppression_lower_domain_idx
   ON public.suppression (lower(domain))
   WHERE domain IS NOT NULL;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS contact_emails_domain_lower_idx
+  ON public.contact_emails (split_part(lower(btrim(email)), '@', 2))
+  WHERE email IS NOT NULL AND btrim(email) <> '';
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS enrich_people_final_domain_lower_idx
+  ON public.enrich_people (split_part(lower(btrim(final_email)), '@', 2))
+  WHERE final_email IS NOT NULL AND btrim(final_email) <> '';

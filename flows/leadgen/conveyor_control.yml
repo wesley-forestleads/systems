@@ -33,28 +33,28 @@ inputs:
     description: Only people in this bucket of the list (used when action is on).
   - id: s1_flow_id
     type: STRING
-    defaults: s1_scrape_fit
-    description: Stage 1 scrape flow id in forestleads.leadgen (s1_scrape_fit or s1_scrape_fast).
+    defaults: ""
+    description: Stage 1 scrape flow id (blank preserves existing setting on update, or defaults to s1_scrape_fit on insert).
   - id: icp_tool_flow_id
     type: STRING
-    defaults: check_icp_fit
-    description: ICP tool subflow in forestleads.tools (e.g. check_icp_fit or check_icp_fit_electrical).
+    defaults: ""
+    description: ICP tool subflow in forestleads.tools (blank preserves existing setting on update, or defaults to check_icp_fit on insert).
   - id: s2_flow_id
     type: STRING
-    defaults: s2_icp_batch
-    description: Stage 2 ICP flow id in forestleads.leadgen (s2_icp_batch or s2_icp_companies for 1-column fallback).
+    defaults: ""
+    description: Stage 2 ICP flow id (blank preserves existing setting on update, or defaults to s2_icp_batch on insert).
   - id: s3_flow_id
     type: STRING
-    defaults: s3_email_batch
-    description: Stage 3 email flow id in forestleads.leadgen (s3_email_batch or s3_email_people for 1-column fallback).
+    defaults: ""
+    description: Stage 3 email flow id (blank preserves existing setting on update, or defaults to s3_email_batch on insert).
   - id: s4_flow_id
     type: STRING
-    defaults: s4_personalize_batch
-    description: Stage 4 personalization flow id in forestleads.leadgen (s4_personalize_batch or s4_personalize_companies for 1-column fallback).
+    defaults: ""
+    description: Stage 4 personalization flow id (blank preserves existing setting on update, or defaults to s4_personalize_batch on insert).
   - id: exclude_list_id
     type: INT
-    defaults: 80
-    description: Global exclude list id (80 for Forest Leads; set 0 to disable exclusion for client lists).
+    defaults: -1
+    description: Global exclude list id (-1 preserves existing setting on update or defaults to 80 on insert; 0 disables exclusion).
 
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
@@ -83,14 +83,31 @@ tasks:
         s1_flow_id, icp_tool_flow_id, s2_flow_id, s3_flow_id, s4_flow_id, exclude_list_id, started_at
       )
       SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric),
-             :s1_flow_id, :icp_tool_flow_id, :s2_flow_id, :s3_flow_id, :s4_flow_id, NULLIF(CAST(:exclude_list_id AS bigint), 0), now()
+             COALESCE(NULLIF(btrim(:s1_flow_id), ''), 's1_scrape_fit'),
+             COALESCE(NULLIF(btrim(:icp_tool_flow_id), ''), 'check_icp_fit'),
+             COALESCE(NULLIF(btrim(:s2_flow_id), ''), 's2_icp_batch'),
+             COALESCE(NULLIF(btrim(:s3_flow_id), ''), 's3_email_batch'),
+             COALESCE(NULLIF(btrim(:s4_flow_id), ''), 's4_personalize_batch'),
+             CASE
+               WHEN CAST(:exclude_list_id AS bigint) < 0 THEN 80
+               WHEN CAST(:exclude_list_id AS bigint) = 0 THEN NULL
+               ELSE CAST(:exclude_list_id AS bigint)
+             END,
+             now()
       FROM public.lists l WHERE l.id = CAST(:list_id AS bigint)
       ON CONFLICT (list_id) DO UPDATE SET
         enabled = true, bucket = EXCLUDED.bucket,
         email_cap_usd = EXCLUDED.email_cap_usd, personalize_cap_usd = EXCLUDED.personalize_cap_usd,
-        s1_flow_id = EXCLUDED.s1_flow_id, icp_tool_flow_id = EXCLUDED.icp_tool_flow_id,
-        s2_flow_id = EXCLUDED.s2_flow_id, s3_flow_id = EXCLUDED.s3_flow_id, s4_flow_id = EXCLUDED.s4_flow_id,
-        exclude_list_id = EXCLUDED.exclude_list_id,
+        s1_flow_id = COALESCE(NULLIF(btrim(:s1_flow_id), ''), enrich_conveyor.s1_flow_id),
+        icp_tool_flow_id = COALESCE(NULLIF(btrim(:icp_tool_flow_id), ''), enrich_conveyor.icp_tool_flow_id),
+        s2_flow_id = COALESCE(NULLIF(btrim(:s2_flow_id), ''), enrich_conveyor.s2_flow_id),
+        s3_flow_id = COALESCE(NULLIF(btrim(:s3_flow_id), ''), enrich_conveyor.s3_flow_id),
+        s4_flow_id = COALESCE(NULLIF(btrim(:s4_flow_id), ''), enrich_conveyor.s4_flow_id),
+        exclude_list_id = CASE
+          WHEN CAST(:exclude_list_id AS bigint) < 0 THEN enrich_conveyor.exclude_list_id
+          WHEN CAST(:exclude_list_id AS bigint) = 0 THEN NULL
+          ELSE CAST(:exclude_list_id AS bigint)
+        END,
         started_at = now(), stopped_at = NULL, stop_reason = NULL,
         idle_s1 = 0, idle_s1b = 0, idle_s2 = 0, idle_s3 = 0, idle_s4 = 0, idle_s5 = 0, updated_at = now()
 
