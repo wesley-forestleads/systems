@@ -508,6 +508,39 @@ def check_isolation() -> None:
         """)
 
 
+def probe_s1_testmode() -> None:
+    import time as _time
+
+    lid = setup_fixture()
+    psql("TRUNCATE TABLE public.enrich_scrape_test;")
+    t0 = _time.monotonic()
+    r = kd.run_flow(
+        "forestleads.leadgen",
+        "s1_scrape_fast",
+        {
+            "list_id": lid,
+            "bucket": FIXTURE_BUCKET,
+            "batch_size": 3,
+            "concurrency": 4,
+            "test_mode": True,
+            "domains": "alpha-agency.ci-fixture.invalid,gamma-free.wixsite.com",
+        },
+    )
+    elapsed = _time.monotonic() - t0
+    assert r["state"] == "SUCCESS", f"s1_scrape_fast test_mode failed: {r}"
+    rows = psql_json(
+        f"SELECT domain, scrape_status, scrape_method, scrape_seconds "
+        f"FROM public.enrich_scrape_test WHERE list_id = {lid} ORDER BY domain;"
+    )
+    assert len(rows) == 2, f"Expected 2 rows in enrich_scrape_test, got {rows}"
+    by_dom = {row["domain"]: row for row in rows}
+    assert by_dom["gamma-free.wixsite.com"]["scrape_method"] == "skipped"
+    assert by_dom["alpha-agency.ci-fixture.invalid"]["scrape_status"] == "STOPPED"
+    assert elapsed < 30, f"Expected pre-baked s1_scrape_fast to finish in < 30s without pip install, took {elapsed:.1f}s"
+    psql(f"DELETE FROM public.enrich_scrape_test WHERE list_id = {lid};")
+    print(f"S1 PRE-BAKED TEST_MODE PROBE PASSED in {elapsed:.1f}s: {rows}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
@@ -517,6 +550,7 @@ def main() -> int:
     ap.add_argument("--probe-personalize", action="store_true")
     ap.add_argument("--check-cap-pause", action="store_true")
     ap.add_argument("--check-isolation", action="store_true")
+    ap.add_argument("--probe-s1-testmode", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -537,6 +571,9 @@ def main() -> int:
         ran = True
     if args.check_isolation:
         check_isolation()
+        ran = True
+    if args.probe_s1_testmode:
+        probe_s1_testmode()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()

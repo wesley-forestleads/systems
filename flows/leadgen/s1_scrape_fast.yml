@@ -244,10 +244,10 @@ tasks:
     type: io.kestra.plugin.scripts.python.Commands
     runIf: "{{ (outputs.split_free_builders.outputs.fetch_count ?? 0) > 0 }}"
     timeout: PT45M
-    containerImage: python:3.13-slim
+    containerImage: forestleads/scraper:1.0
     taskRunner:
       type: io.kestra.plugin.scripts.runner.docker.Docker
-      pullPolicy: IF_NOT_PRESENT
+      pullPolicy: NEVER
     namespaceFiles:
       enabled: true
       include:
@@ -257,8 +257,6 @@ tasks:
     outputFiles:
       - stage.csv
       - plain_results.jsonl
-    beforeCommands:
-      - pip install --quiet --disable-pip-version-check --root-user-action=ignore requests beautifulsoup4 lxml charset-normalizer
     commands:
       - >-
         python scripts/plain_fetch.py --input companies.json

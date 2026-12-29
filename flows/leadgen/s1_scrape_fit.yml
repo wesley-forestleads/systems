@@ -189,10 +189,10 @@ tasks:
     type: io.kestra.plugin.scripts.python.Commands
     runIf: "{{ outputs.pick_companies.size > 0 }}"
     timeout: PT45M
-    containerImage: python:3.13-slim
+    containerImage: forestleads/scraper:1.0
     taskRunner:
       type: io.kestra.plugin.scripts.runner.docker.Docker
-      pullPolicy: IF_NOT_PRESENT
+      pullPolicy: NEVER
     namespaceFiles:
       enabled: true
       include:
@@ -204,8 +204,6 @@ tasks:
     outputFiles:
       - home.csv
       - state.jsonl
-    beforeCommands:
-      - pip install --quiet --disable-pip-version-check --root-user-action=ignore requests beautifulsoup4 lxml charset-normalizer
     commands:
       - >-
         python scripts/plain_fetch_split.py home --input companies.json --free-hosts free_hosts.json
@@ -433,10 +431,10 @@ tasks:
     type: io.kestra.plugin.scripts.python.Commands
     runIf: "{{ (outputs.pick_inner.size ?? 0) > 0 }}"
     timeout: PT45M
-    containerImage: python:3.13-slim
+    containerImage: forestleads/scraper:1.0
     taskRunner:
       type: io.kestra.plugin.scripts.runner.docker.Docker
-      pullPolicy: IF_NOT_PRESENT
+      pullPolicy: NEVER
     namespaceFiles:
       enabled: true
       include:
@@ -447,8 +445,6 @@ tasks:
       state_in.jsonl: "{{ outputs.plain_home.outputFiles['state.jsonl'] }}"
     outputFiles:
       - full.csv
-    beforeCommands:
-      - pip install --quiet --disable-pip-version-check --root-user-action=ignore requests beautifulsoup4 lxml charset-normalizer
     commands:
       - >-
         python scripts/plain_fetch_split.py inner --companies companies.json --state state_in.jsonl

@@ -25,6 +25,7 @@ import argparse
 import csv
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -52,9 +53,9 @@ try:
 except Exception:
     PARSER = "html.parser"
 
-FETCH_SECONDS = 30            # hard limit per fetch (connect + download)
-PAGE_TIMEOUT = (10, 20)       # requests connect / read-idle timeouts, both inside FETCH_SECONDS
-SITE_BUDGET = 120             # stop starting new inner-page fetches after this many seconds on one site
+FETCH_SECONDS = 18            # hard limit per fetch (connect + download)
+PAGE_TIMEOUT = (5, 12)        # requests connect / read-idle timeouts, both inside FETCH_SECONDS
+SITE_BUDGET = 40              # stop starting new inner-page fetches after this many seconds on one site
 MAX_BYTES = 4 * 1024 * 1024
 MAX_PAGE_CHARS = 40000
 CAP = 30000
@@ -169,15 +170,37 @@ def _err(url, status, kind, msg=""):
     return {"ok": False, "status": status, "url": url, "html": None, "err": kind + (": " + msg[:140] if msg else "")}
 
 
+def dns_dead(host):
+    """Return True when DNS definitively has no address / NXDOMAIN for host."""
+    h = clean_domain(host)
+    if not h:
+        return True
+    try:
+        socket.getaddrinfo(h, None)
+        return False
+    except socket.gaierror as e:
+        # EAI_NONAME (-2 on Linux, 11001 WSAHOST_NOT_FOUND on Windows) / EAI_NODATA (-5)
+        if e.errno in (-2, -5, 11001, 11004):
+            return True
+        msg = str(e).lower()
+        return "name or service not known" in msg or "no address associated" in msg or "getaddrinfo failed" in msg
+    except Exception:
+        return False
+
+
 def fetch(url):
-    """dict(ok, status, url, html, err). err kinds: dns, dns_temp, refused, timeout, ssl, connection, ..."""
+    """dict(ok, status, url, html, err). err kinds: dns, dns_temp, refused, connect_timeout, read_timeout, ssl, connection, ..."""
     t0 = time.monotonic()
     try:
         r = sess().get(url, timeout=PAGE_TIMEOUT, allow_redirects=True, verify=False, stream=True)
     except requests.exceptions.SSLError as e:
         return _err(url, None, "ssl", str(e))
+    except requests.exceptions.ConnectTimeout:
+        return _err(url, None, "connect_timeout")
+    except requests.exceptions.ReadTimeout:
+        return _err(url, None, "read_timeout")
     except requests.exceptions.Timeout:
-        return _err(url, None, "timeout")
+        return _err(url, None, "read_timeout")
     except requests.exceptions.ConnectionError as e:
         msg = str(e)
         low = msg.lower()
@@ -187,8 +210,10 @@ def fetch(url):
             return _err(url, None, "dns_temp")
         if "refused" in low:
             return _err(url, None, "refused")
+        if "connect timeout" in low or "connecttimeout" in low:
+            return _err(url, None, "connect_timeout")
         if "timed out" in low:
-            return _err(url, None, "timeout")
+            return _err(url, None, "read_timeout")
         return _err(url, None, "connection", msg)
     except requests.exceptions.TooManyRedirects:
         return _err(url, None, "too_many_redirects")
@@ -229,9 +254,9 @@ def fetch(url):
 
 
 def fetch_retry(url):
-    """One retry, only for a dropped connection / timeout or a 5xx answer."""
+    """One retry, only for a dropped connection / read_timeout or a 5xx answer (never connect_timeout)."""
     r = fetch(url)
-    dropped = (not r["ok"]) and r["err"].split(":")[0] in ("connection", "timeout", "read")
+    dropped = (not r["ok"]) and r["err"].split(":")[0] in ("connection", "read_timeout", "read")
     server = r["status"] is not None and r["status"] >= 500
     if dropped or server:
         time.sleep(0.5)
@@ -434,7 +459,7 @@ def do_site(domain):
 
     attempts, home = [], None
     for url in (f"https://{domain}", f"http://{domain}", f"https://www.{domain}"):
-        if url.startswith("http://") and attempts and attempts[-1]["err"].startswith(("dns", "refused")):
+        if url.startswith("http://") and attempts and attempts[-1]["err"].startswith(("dns", "refused", "connect_timeout")):
             continue  # same host as https://, no new information
         r = fetch_retry(url)
         attempts.append({"url": url, "status": r["status"], "err": r["err"]})

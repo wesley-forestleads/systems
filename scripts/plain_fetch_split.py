@@ -67,7 +67,7 @@ def do_home(domain, hosts):
 
     attempts, home = [], None
     for url in (f"https://{domain}", f"http://{domain}", f"https://www.{domain}"):
-        if url.startswith("http://") and attempts and attempts[-1]["err"].startswith(("dns", "refused")):
+        if url.startswith("http://") and attempts and attempts[-1]["err"].startswith(("dns", "refused", "connect_timeout")):
             continue
         r = pf.fetch_retry(url)
         attempts.append({"url": url, "status": r["status"], "err": r["err"]})

@@ -55,21 +55,20 @@ tasks:
     options:
       allowFailed: true
       timeout:
-        readIdleTimeout: PT60S
-    timeout: PT90S
+        readIdleTimeout: PT25S
+    timeout: PT40S
     allowFailure: true
 
-  # Step 2b. Cap the homepage text as soon as it is fetched. Later steps use this small copy.
+  # Step 2b. Cap the homepage text AND extract candidate links in one parse so the 1-4 MB raw file is read once.
   - id: cap_homepage
     type: io.kestra.plugin.graalvm.js.Eval
     outputs:
       - body
+      - links_json
     script: |
       (function() {
-      // Keep only what the next steps need from one treg reply: the page text capped at PAGE_CAP characters, the
-      // billing info and any error text. The raw reply (1 to 4 MB on some sites) stays in internal storage and never
-      // becomes a task output (Kestra's message limit is 1 MB).
       var PAGE_CAP = 30000;
+      var DOMAIN = {{ outputs.clean_domain.outputs.domain | toJson }};
       var RAW = {{ ((outputs.scrape_homepage.uri ?? '') == '' ? null : read(outputs.scrape_homepage.uri)) | toJson }};
       var TEXT_KEYS = ['markdown', 'full_content', 'raw_content', 'content', 'text', 'fit_markdown', 'raw_markdown'];
       function longest(o, d) {
@@ -93,6 +92,37 @@ tasks:
         });
         return best;
       }
+      function absolute(u) {
+        u = String(u || '').trim();
+        if (/^https?:\/\//i.test(u)) return u;
+        if (u.indexOf('//') === 0) return 'https:' + u;
+        if (u.charAt(0) === '/') return 'https://' + DOMAIN + u;
+        return '';
+      }
+      function links(o, md, d, acc) {
+        if (d === 0 && md) {
+          var re = /\[([^\]]{0,120})\]\(((?:https?:\/\/|\/)[^)\s]+)\)/g;
+          var m;
+          while ((m = re.exec(md)) !== null) {
+            var full = absolute(m[2]);
+            if (full) acc.push({url: full, text: m[1]});
+          }
+        }
+        if (d > 6 || o === null || typeof o !== 'object') return acc;
+        if (Array.isArray(o)) {
+          o.slice(0, 500).forEach(function (v) { links(v, null, d + 1, acc); });
+          return acc;
+        }
+        var u = absolute(o.href || o.url);
+        if (u && d > 0) {
+          acc.push({url: u, text: String(o.text || o.title || '').slice(0, 120)});
+        }
+        Object.keys(o).forEach(function (k) {
+          var v = o[k];
+          if (v !== null && typeof v === 'object') links(v, null, d + 1, acc);
+        });
+        return acc;
+      }
       var b = null;
       if (typeof RAW === 'string') {
         try { b = JSON.parse(RAW); } catch (e) { b = null; }
@@ -100,18 +130,19 @@ tasks:
         b = RAW;
       }
       if (!b || typeof b !== 'object') {
-        return {body: (RAW === null || RAW === undefined) ? '' : String(RAW).slice(0, 2000)};
+        return {body: (RAW === null || RAW === undefined) ? '' : String(RAW).slice(0, 2000), links_json: '[]'};
       }
       var pages = (b.output && Array.isArray(b.output.pages)) ? b.output.pages : [];
-      var slim = {_treg: b._treg || {}, output: {pages: pages.length ? [{markdown: longest(pages, 0).slice(0, PAGE_CAP)}] : []}};
+      var fullMd = longest(pages, 0);
+      var rawLinks = fullMd.trim().length >= 200 ? links(pages, fullMd, 0, []).slice(0, 400) : [];
+      var slim = {_treg: b._treg || {}, output: {pages: pages.length ? [{markdown: fullMd.slice(0, PAGE_CAP)}] : []}};
       ['error', 'message', 'detail', 'reason'].forEach(function (k) {
         if (b[k]) slim[k] = (typeof b[k] === 'string') ? b[k].slice(0, 500) : JSON.stringify(b[k]).slice(0, 500);
       });
-      return {body: JSON.stringify(slim)};
+      return {body: JSON.stringify(slim), links_json: JSON.stringify(rawLinks)};
       })
 
-  # Step 3. Check the homepage text and choose up to 5 inner pages worth reading (keyword rules over its links).
-  # Also keeps the same-site links that matched no keyword, and says whether a site map is needed (fewer than 3 picks).
+  # Step 3. Check the capped homepage text and choose up to 5 inner pages worth reading (keyword rules over extracted links).
   - id: choose_inner_pages
     type: io.kestra.plugin.graalvm.js.Eval
     outputs:
@@ -125,7 +156,8 @@ tasks:
       - needs_site_map
     script: |
       (function() {
-      var RESP = {{ ((outputs.scrape_homepage.uri ?? '') == '' ? null : read(outputs.scrape_homepage.uri)) | toJson }};
+      var RESP = {{ (outputs.cap_homepage.outputs.body ?? null) | toJson }};
+      var RAW_LINKS = JSON.parse({{ (outputs.cap_homepage.outputs.links_json ?? '[]') | toJson }});
       var CODE = {{ (outputs.scrape_homepage.code ?? null) | toJson }};
       var DOMAIN = {{ outputs.clean_domain.outputs.domain | toJson }};
       var MAX_INNER = 5;
@@ -289,7 +321,7 @@ tasks:
         err = errText(b, CODE);
         if (!err) err = (pages.length === 0) ? 'no pages returned' : ('text too short (' + md.trim().length + ' chars)');
       }
-      var chosen = isOk ? choose(links(pages, md, 0, []).slice(0, 400), DOMAIN, MAX_INNER, 'https://' + DOMAIN)
+      var chosen = isOk ? choose(RAW_LINKS, DOMAIN, MAX_INNER, 'https://' + DOMAIN)
                         : {picked: [], unscored: []};
       var urls = chosen.picked;
 
@@ -666,8 +698,8 @@ tasks:
         options:
           allowFailed: true
           timeout:
-            readIdleTimeout: PT60S
-        timeout: PT90S
+            readIdleTimeout: PT30S
+        timeout: PT45S
         allowFailure: true
 
       # Cap this page's text as soon as it is fetched (see cap_homepage).
