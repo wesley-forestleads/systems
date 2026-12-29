@@ -1,0 +1,39 @@
+id: purge_old_executions
+namespace: system
+
+description: |
+  Nightly Kestra metadata retention job (30-day window: dateAdd(-30, 'DAYS')).
+  Purges finished Kestra executions, task outputs, metrics, and internal execution logs older than 30 days
+  so Kestra's internal Postgres database stays lean. Lead enrichment results in LeadsDB are untouched.
+
+labels:
+  purpose: maintenance
+
+concurrency:
+  behavior: CANCEL
+  limit: 1
+
+inputs:
+  - id: retention_days
+    type: INT
+    defaults: 30
+    description: Keep Kestra execution metadata and logs newer than this many days.
+
+triggers:
+  - id: nightly_0330
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 3 * * *"
+
+tasks:
+  - id: purge_executions
+    type: io.kestra.plugin.core.execution.PurgeExecutions
+    endDate: "{{ now() | dateAdd(-inputs.retention_days, 'DAYS') }}"
+    states:
+      - SUCCESS
+      - WARNING
+      - CANCELLED
+      - KILLED
+
+  - id: purge_logs
+    type: io.kestra.plugin.core.log.PurgeLogs
+    endDate: "{{ now() | dateAdd(-inputs.retention_days, 'DAYS') }}"

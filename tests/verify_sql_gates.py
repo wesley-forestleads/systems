@@ -139,10 +139,58 @@ def cleanup_fixture() -> None:
         print(f"CLEANED UP fixture list_id={lid}")
 
 
+def check_hygiene() -> None:
+    expected_indexes = {
+        "enrich_people_final_email_lower_idx",
+        "list_members_list_bucket_contact_idx",
+        "suppression_lower_email_idx",
+        "suppression_lower_domain_idx",
+    }
+    rows = psql_json(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
+        "AND indexname IN ('enrich_people_final_email_lower_idx','list_members_list_bucket_contact_idx',"
+        "'suppression_lower_email_idx','suppression_lower_domain_idx')"
+    )
+    found = {r["indexname"] for r in rows}
+    missing = sorted(expected_indexes - found)
+
+    explain_raw = psql(
+        "EXPLAIN (FORMAT JSON) SELECT 1 FROM public.enrich_people "
+        "WHERE lower(btrim(final_email)) = 'test@example.com' AND final_email IS NOT NULL;"
+    )
+    plan_json = json.loads(explain_raw)
+    node_type = plan_json[0]["Plan"]["Node Type"]
+
+    dead_raw = psql(
+        "SELECT COALESCE(n_dead_tup, 0) FROM pg_stat_user_tables "
+        "WHERE schemaname = 'public' AND relname = 'contact_emails';"
+    )
+    dead_tuples = int(dead_raw.strip() or "0")
+
+    host, auth = kd.load_kestra_config()
+    code, body = kd.http_request(f"{host}/api/v1/main/flows/system/purge_old_executions", "GET", auth)
+    purge_src = body.decode("utf-8", "replace") if code == 200 else ""
+
+    failures = []
+    if missing:
+        failures.append(f"Missing indexes: {missing}")
+    if node_type == "Seq Scan":
+        failures.append(f"enrich_people lower(btrim(final_email)) still uses Seq Scan (got {node_type})")
+    if dead_tuples >= 1000:
+        failures.append(f"contact_emails dead_tuples={dead_tuples} (expected < 1000)")
+    if code != 200 or "-30" not in purge_src:
+        failures.append(f"system/purge_old_executions missing or not 30d (HTTP {code})")
+
+    if failures:
+        raise AssertionError("HYGIENE CHECK FAILED:\n  - " + "\n  - ".join(failures))
+    print(f"HYGIENE CHECK PASSED: indexes={sorted(found)}, plan={node_type}, contact_emails_dead={dead_tuples}, purge_flow=HTTP {code} (30d)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
     ap.add_argument("--cleanup-fixture", action="store_true")
+    ap.add_argument("--check-hygiene", action="store_true")
     args = ap.parse_args()
 
     if args.setup_fixture:
@@ -150,6 +198,9 @@ def main() -> int:
         return 0
     if args.cleanup_fixture:
         cleanup_fixture()
+        return 0
+    if args.check_hygiene:
+        check_hygiene()
         return 0
     ap.print_help()
     return 0
