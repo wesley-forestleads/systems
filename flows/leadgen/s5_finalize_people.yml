@@ -38,6 +38,11 @@ inputs:
     defaults: dify-enriched
     description: Only people in this bucket of the list.
 
+  - id: require_target_icp
+    type: BOOL
+    defaults: false
+    description: When true, require enrich_companies.target_icp to be non-empty before marking READY (false keeps legacy lists with NULL target_icp compatible).
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   exclude_list_id: 80
@@ -55,6 +60,7 @@ tasks:
       list_id: "{{ inputs.list_id }}"
       bucket: "{{ inputs.bucket }}"
       exclude_list_id: "{{ vars.exclude_list_id }}"
+      require_target_icp: "{{ inputs.require_target_icp }}"
     sql: |
       WITH base AS (
         SELECT DISTINCT ON (lm.contact_id) lm.contact_id, ct.company_id, ct.first_name
@@ -79,7 +85,8 @@ tasks:
             WHEN p.email_status = 'OK' AND btrim(COALESCE(p.final_email, '')) <> ''
                  AND c.pers_status = 'OK'
                  AND btrim(COALESCE(c.personalization, '')) <> ''
-                 AND btrim(COALESCE(c.variable_1, '')) <> '' THEN 'READY'
+                 AND btrim(COALESCE(c.variable_1, '')) <> ''
+                 AND (NOT CAST(:require_target_icp AS boolean) OR btrim(COALESCE(c.target_icp, '')) <> '') THEN 'READY'
             ELSE NULL
           END AS cand_status,
           CASE

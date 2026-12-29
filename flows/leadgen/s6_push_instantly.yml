@@ -10,7 +10,7 @@ description: |
   person PUSHED (Instantly created the lead) or SKIPPED (Instantly did not create it: duplicate, blocklist, bad email).
   Picks only final_status = READY, push_status IS NULL, one row per email, and skips emails already PUSHED or on public.suppression.
   Fields: email, first_name, last_name, company_name, website, personalization (Instantly core field, {{personalization}}),
-  custom_variables {"Variable 1": variable_1, "linkedIn": linkedin_url}. The key "Variable 1" must match the campaign merge field exactly.
+  custom_variables {"Variable 1": variable_1, "Target ICP": target_icp, "linkedIn": linkedin_url} (omitting NULL/empty optional keys).
   The campaign is never created or started by this flow. Check the campaign status in Instantly before a real run.
 
 concurrency:
@@ -59,6 +59,11 @@ inputs:
     type: BOOL
     defaults: false
     description: Ask Instantly to verify emails on import. Costs Instantly credits and the emails are already verified by s3.
+
+  - id: target_icp_field
+    type: STRING
+    defaults: "Target ICP"
+    description: Instantly custom variable name for enrich_companies.target_icp (omitted via json_strip_nulls when NULL or blank).
 
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
@@ -141,6 +146,7 @@ tasks:
     parameters:
       list_id: "{{ inputs.list_id }}"
       ids: "{{ outputs.pick.rows[0].ids }}"
+      target_icp_field: "{{ inputs.target_icp_field }}"
     sql: |
       SELECT CAST(json_agg(x.lead) AS text) AS leads FROM (
         SELECT json_strip_nulls(json_build_object(
@@ -151,6 +157,7 @@ tasks:
                  'website', COALESCE(NULLIF(btrim(co.website), ''), 'https://' || ec.domain),
                  'personalization', btrim(ec.personalization),
                  'custom_variables', json_strip_nulls(json_build_object('Variable 1', btrim(ec.variable_1),
+                                                                        CAST(:target_icp_field AS text), NULLIF(btrim(COALESCE(ec.target_icp, '')), ''),
                                                                         'linkedIn', NULLIF(btrim(COALESCE(ct.linkedin_url, '')), ''))))) AS lead
         FROM {{ vars.people_table }} p
         JOIN public.contacts ct ON ct.id = p.contact_id
@@ -191,6 +198,7 @@ tasks:
             parameters:
               list_id: "{{ inputs.list_id }}"
               ids: "{{ fromJson(item.value).ids }}"
+              target_icp_field: "{{ inputs.target_icp_field }}"
             sql: |
               SELECT CAST(json_agg(json_strip_nulls(json_build_object(
                        'email', lower(btrim(p.final_email)),
@@ -200,6 +208,7 @@ tasks:
                        'website', COALESCE(NULLIF(btrim(co.website), ''), 'https://' || ec.domain),
                        'personalization', btrim(ec.personalization),
                        'custom_variables', json_strip_nulls(json_build_object('Variable 1', btrim(ec.variable_1),
+                                                                              CAST(:target_icp_field AS text), NULLIF(btrim(COALESCE(ec.target_icp, '')), ''),
                                                                               'linkedIn', NULLIF(btrim(COALESCE(ct.linkedin_url, '')), ''))))
                      ) ORDER BY p.contact_id) AS text) AS leads
               FROM {{ vars.people_table }} p
@@ -248,6 +257,7 @@ tasks:
               run_id: "{{ execution.id }}"
               ids: "{{ fromJson(item.value).ids }}"
               created: "{{ outputs.post.body | jq('[.created_leads[]? | {email: (.email | ascii_downcase), id}]') | first | toJson }}"
+              batch_stats: "{{ outputs.post.body | jq('{dup: (.duplicated_leads // 0), blk: (.in_blocklist // 0), inv: (.invalid_email_count // 0), skip: (.skipped_count // 0)}') | first | toJson }}"
             sql: |
               WITH ids AS (
                 SELECT CAST(v AS bigint) AS contact_id FROM jsonb_array_elements_text(CAST(:ids AS jsonb)) v
@@ -264,6 +274,8 @@ tasks:
               )
               UPDATE {{ vars.people_table }} p
               SET push_status = CASE WHEN t.lead_id IS NOT NULL THEN 'PUSHED' ELSE 'SKIPPED' END,
+                  final_reason = CASE WHEN t.lead_id IS NOT NULL THEN p.final_reason
+                                      ELSE COALESCE(NULLIF(btrim(p.final_reason), ''), 'instantly_skipped ' || :batch_stats) END,
                   instantly_lead_id = t.lead_id,
                   pushed_at = now(),
                   push_campaign_id = :campaign_id,

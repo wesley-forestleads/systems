@@ -186,23 +186,88 @@ def check_hygiene() -> None:
     print(f"HYGIENE CHECK PASSED: indexes={sorted(found)}, plan={node_type}, contact_emails_dead={dead_tuples}, purge_flow=HTTP {code} (30d)")
 
 
+def check_target_icp() -> None:
+    lid = setup_fixture()
+    seed_sql = f"""
+    INSERT INTO public.enrich_companies (
+      list_id, company_id, domain, company, scrape_status, icp_status, icp_fit,
+      pers_status, personalization, variable_1, target_icp
+    )
+    SELECT {lid}, id, domain, name, 'OK', 'OK', true,
+           'OK', 'Loved your Nike ROAS case study.', 'local SEO services', 'regional healthcare systems'
+    FROM public.companies WHERE domain = 'alpha-agency.ci-fixture.invalid'
+    UNION ALL
+    SELECT {lid}, id, domain, name, 'OK', 'OK', true,
+           'OK', 'Noticed your design-build electrical work.', 'commercial electrical bids', NULL
+    FROM public.companies WHERE domain = 'beta-electric.ci-fixture.invalid';
+
+    INSERT INTO public.enrich_people (list_id, contact_id, company_id, email_status, final_email, email_source)
+    SELECT {lid}, ct.id, ct.company_id, 'OK', 'alice@alpha-agency.ci-fixture.invalid', 'apollo'
+    FROM public.contacts ct
+    JOIN public.companies co ON co.id = ct.company_id
+    WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'alpha-agency.ci-fixture.invalid'
+    UNION ALL
+    SELECT {lid}, ct.id, ct.company_id, 'OK', 'brian@beta-electric.ci-fixture.invalid', 'apollo'
+    FROM public.contacts ct
+    JOIN public.companies co ON co.id = ct.company_id
+    WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'beta-electric.ci-fixture.invalid';
+    """
+    psql(seed_sql)
+
+    r_s5 = kd.run_flow("forestleads.leadgen", "s5_finalize_people", {"list_id": lid, "bucket": FIXTURE_BUCKET})
+    assert r_s5["state"] == "SUCCESS", f"s5_finalize_people failed: {r_s5}"
+    ready_cnt = int(psql(f"SELECT count(*) FROM public.enrich_people WHERE list_id = {lid} AND final_status = 'READY';").strip())
+    assert ready_cnt == 2, f"Expected 2 READY contacts in DB, got {ready_cnt}"
+
+    r_s6 = kd.run_flow(
+        "forestleads.leadgen",
+        "s6_push_instantly",
+        {"list_id": lid, "campaign_id": "00000000-0000-0000-0000-000000000000", "dry_run": True},
+    )
+    assert r_s6["state"] == "SUCCESS", f"s6_push_instantly dry_run failed: {r_s6}"
+
+    sample_json = None
+    for entry in r_s6["logs"]:
+        msg = entry.get("message") or ""
+        if msg.startswith("SAMPLE_LEADS "):
+            sample_json = json.loads(msg[len("SAMPLE_LEADS "):])
+            break
+    assert sample_json is not None, f"SAMPLE_LEADS log not found in s6 logs: {r_s6['logs']}"
+
+    by_email = {item["email"]: item for item in sample_json}
+    alice_cv = by_email["alice@alpha-agency.ci-fixture.invalid"]["custom_variables"]
+    brian_cv = by_email["brian@beta-electric.ci-fixture.invalid"]["custom_variables"]
+
+    assert alice_cv.get("Variable 1") == "local SEO services", f"Alice Variable 1 mismatch: {alice_cv}"
+    assert alice_cv.get("Target ICP") == "regional healthcare systems", f"Alice missing Target ICP: {alice_cv}"
+    assert brian_cv.get("Variable 1") == "commercial electrical bids", f"Brian Variable 1 mismatch: {brian_cv}"
+    assert "Target ICP" not in brian_cv, f"Legacy NULL Target ICP should be stripped, got: {brian_cv}"
+    print(f"TARGET ICP CHECK PASSED: Alice={alice_cv}, Brian={brian_cv}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
     ap.add_argument("--cleanup-fixture", action="store_true")
     ap.add_argument("--check-hygiene", action="store_true")
+    ap.add_argument("--check-target-icp", action="store_true")
     args = ap.parse_args()
 
+    ran = False
     if args.setup_fixture:
         setup_fixture()
-        return 0
-    if args.cleanup_fixture:
-        cleanup_fixture()
-        return 0
+        ran = True
     if args.check_hygiene:
         check_hygiene()
-        return 0
-    ap.print_help()
+        ran = True
+    if args.check_target_icp:
+        check_target_icp()
+        ran = True
+    if args.cleanup_fixture:
+        cleanup_fixture()
+        ran = True
+    if not ran:
+        ap.print_help()
     return 0
 
 
