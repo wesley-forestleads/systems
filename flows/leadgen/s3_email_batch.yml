@@ -48,6 +48,11 @@ inputs:
     defaults: 80
     description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
 
+  - id: min_bouncer_batch_size
+    type: INT
+    defaults: 2000
+    description: Threshold to switch from 16-way async sync Bouncer (/verify?timeout=20) to Bouncer Batch API (/verify/batch). Default 2000 avoids whole-batch SMTP greylist tarpit stalls on 500-row conveyor batches.
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   results_table: public.enrich_people
@@ -260,7 +265,7 @@ tasks:
       - >-
         python scripts/batch_s3_email.py --contacts-csv contacts.csv --taken-csv taken.csv
         --out-csv results.csv --batch-id {{ execution.id }} --list-id {{ inputs.list_id }}
-        --concurrency {{ inputs.concurrency }}
+        --concurrency {{ inputs.concurrency }} --min-batch-size {{ inputs.min_bouncer_batch_size }}
 
   - id: load_stage
     type: io.kestra.plugin.jdbc.postgresql.CopyIn

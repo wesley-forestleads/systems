@@ -131,18 +131,28 @@ async def verify_emails_bouncer(
     results: dict[str, dict] = {}
 
     async def verify_sync_subset(subset: list[str]) -> None:
-        sem = asyncio.Semaphore(max(1, sync_concurrency))
+        sem = asyncio.Semaphore(max(1, min(sync_concurrency, 16)))
 
         async def one_sync(em: str) -> None:
             async with sem:
-                try:
-                    resp = await client.get(BOUNCER_SYNC_URL, headers={"x-api-key": bouncer_api_key}, params={"email": em})
-                    if resp.status_code == 200:
-                        results[em] = parse_bouncer_item(resp.json())
-                    else:
-                        results[em] = {"ok": False, "status": "", "reason": f"HTTP {resp.status_code}", "accept_all": False}
-                except Exception as e:
-                    results[em] = {"ok": False, "status": "", "reason": str(e)[:200], "accept_all": False}
+                for attempt in range(2):
+                    try:
+                        resp = await client.get(
+                            BOUNCER_SYNC_URL,
+                            headers={"x-api-key": bouncer_api_key},
+                            params={"email": em, "timeout": "20"},
+                        )
+                        if resp.status_code == 200:
+                            results[em] = parse_bouncer_item(resp.json())
+                            return
+                        if resp.status_code not in (429, 500, 502, 503, 504) or attempt == 1:
+                            results[em] = {"ok": False, "status": "", "reason": f"HTTP {resp.status_code}", "accept_all": False}
+                            return
+                    except Exception as e:
+                        if attempt == 1:
+                            results[em] = {"ok": False, "status": "", "reason": str(e)[:200], "accept_all": False}
+                            return
+                    await asyncio.sleep(1.5)
 
         await asyncio.gather(*(one_sync(em) for em in subset))
 
