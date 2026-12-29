@@ -1,0 +1,43 @@
+id: relay_test
+namespace: forestleads.sandbox
+description: Webhook Relay Cloud test flow (lip5i). Duplicate guard keeps a marker file per relay event ID in the Kestra storage folder.
+
+tasks:
+  - id: guard
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    env:
+      HEADERS: "{{ trigger.headers }}"
+      BODY: "{{ trigger.body }}"
+    commands:
+      - |
+        set -eu
+        DIR=/app/storage/relay_seen
+        mkdir -p "$DIR"
+        echo "headers: $HEADERS"
+        EID=$(printf '%s' "$HEADERS" | sed -n 's/.*[Xx]-[Ww]ebhook[Rr]elay-[Ee]vent-[Ii]d"*[:=] *\[*"*\([^]",}]*\).*/\1/p')
+        if [ -z "$EID" ]; then EID=$(printf '%s' "$BODY" | sha256sum | cut -c1-64); fi
+        if [ -e "$DIR/$EID" ]; then
+          echo '::{"outputs":{"dup":"yes"}}::'
+        else
+          : > "$DIR/$EID"
+          echo '::{"outputs":{"dup":"no"}}::'
+        fi
+
+  - id: is_new
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.guard.vars.dup == 'no' }}"
+    then:
+      - id: log_accepted
+        type: io.kestra.plugin.core.log.Log
+        message: "relay test event accepted"
+    else:
+      - id: log_dup
+        type: io.kestra.plugin.core.log.Log
+        message: "relay test event duplicate, skipped"
+
+triggers:
+  - id: relay_webhook
+    type: io.kestra.plugin.core.trigger.Webhook
+    key: "{{ secret('WEBHOOK_RELAY_TEST_KEY') }}"

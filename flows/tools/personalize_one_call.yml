@@ -2,12 +2,12 @@ id: personalize_one_call
 namespace: forestleads.tools
 
 description: |
-  Write cold-email personalization for ONE company from website text that was already scraped, with ONE DeepSeek call.
-    Drop-in alternative to forestleads.tools.personalize_company: same inputs, same outputs (ok, personalization, personalization_source,
-    case_study_line, achievement_line, variable_1, research_json, input_tokens, output_tokens, cost_usd, error).
-    One call returns {type, x, client_name, client_kind, evidence, ai_variable_1}. The site text comes first in the prompt so DeepSeek can cache the prefix.
-    Code then builds "I saw you " + x + ", impressive." and checks it (numbers in site text, client name real and a company, evidence quote present, length 110 case study / 120 achievement, weak achievement block).
-    If the model says none or a check fails, personalization is the same generic line personalize_company uses, and variable_1 comes from the same call.
+  Write cold-email personalization for ONE company from website text that was already scraped, with ONE DeepSeek call (plus up to 1 cached-prefix retry when a deterministic quality check rejects the first opener).
+    Drop-in alternative to forestleads.tools.personalize_company: same inputs, same outputs plus target_icp (ok, personalization, personalization_source,
+    case_study_line, achievement_line, target_icp, variable_1, research_json, input_tokens, output_tokens, cost_usd, error).
+    One call returns {type, x, client_name, client_kind, evidence, target_icp, ai_variable_1}. When type is case_study, both target_icp and ai_variable_1 are anchored to that case study so the entire email reads coherently. The site text comes first in the prompt so DeepSeek can cache the prefix.
+    Code then builds "I saw you " + x + ", impressive." and checks it (numbers in site text, client name real and a company, evidence quote present, length 110 case study / 120 achievement, weak case study block, weak achievement block).
+    If a check rejects the first opener, a single retry sends the rejection reason back to DeepSeek (reusing the cached site_text prefix) to pick a different fact and re-align target_icp and ai_variable_1 before falling back to the generic line.
     research_json holds the model reply (the raw JSON) instead of the researcher output; s4 stores it unchanged.
     Never fails the execution on an LLM error or timeout: ok is false when the call failed or site_text is empty; error says why.
     Secret: DEEPSEEK_API_KEY.
@@ -20,66 +20,57 @@ variables:
   price_output_usd_per_million: "1.20"
   nl: "\n"
   instructions: |
-    Task: from the website text above, return ONE JSON object with two jobs.
+    Task: from the website text above, return ONE JSON object with two coordinated jobs (JOB A and JOB B).
     
     JOB A, an opener fragment. Write ONE short fragment for a cold email opener "I saw you ___, impressive." about the company named above, using ONLY the website text above. You cannot browse. Do not use outside knowledge.
     
     Priority:
-    1. "case_study": the best case study or testimonial where the company achieved a concrete result for a client that is a named company or brand (never a person, never a placeholder such as XYZ Corp, Acme, Client A, Company X, never an unnamed "a health clinic" or "an eCommerce brand"). A person who gives a testimonial is NOT the client: use the company or brand they represent, and if the text names only the person, skip it. If an item has no named company or brand, skip it and move on to the next best case study, then achievement, then none.
-    Skip any case study without a concrete result or deliverable.
+    1. "case_study": the best case study or testimonial where the company achieved a concrete, measurable business outcome for a client that is a named B2B or commercial company or brand (never a person, never a placeholder such as XYZ Corp, Acme, Client A, Company X, never an unnamed "a health clinic" or "an eCommerce brand", and never a personal or non-commercial project like a wedding, motorhome graphics, Cub Scout pack, or small childcare). A person who gives a testimonial is NOT the client: use the company or brand they represent, and if the text names only the person, skip it.
+    REQUIRED FOR case_study: It MUST contain a real, impressive quantified metric or specific measurable result copied from the site (e.g., revenue growth, lead/booking count, % increase, ROAS/ROI multiple, #1 Google ranking, or concrete production volume like "40 educational videos"). NEVER pick a bare deliverable or vague outcome without a concrete number (skip "built a new website", "created a logo", "packaging design", "streamlined their online presence", "upgraded website for better functionality", "increased website traffic", "massive jump in ROI", "gain new clients each month", "outperform competitors online"). NEVER pick an embarrassingly small metric (e.g., under $10,000 in annual revenue) or meaningless analytics jargon ("tracked events"). If no case study has a strong quantified result for a commercial client, skip case_study and move on to achievement, then none.
     2. else "achievement": the best concrete achievement of the company itself (a named award, a named notable client or brand they work with, a measurable result, a scale figure). Not years in business, founding story, founder background, degrees, services offered, free offers or generic claims.
     3. else "none".
     
     Rules for x: ONLY the fragment that completes "I saw you ___, impressive." Start with a lowercase past-tense verb (examples: "grew Acme's leads 211% in 6 months", "won the 2024 Webby Award for Best Branding"). No leading "I saw you", no trailing ", impressive.", no quotes. Keep x short so the whole sentence "I saw you " + x + ", impressive." is at most 110 characters for case_study (x at most 85 characters) and at most 120 for achievement (x at most 95 characters). Be terse. Copy every number exactly as written on the site (same digits, same commas, same symbols). Never round, shorten or abbreviate a number (no "215M" for "215,608,479"). If you cannot fit the number, pick another fact. Use no em dashes. Name the client the way the site does.
     
-    JOB B, ai_variable_1. Follow the VARIABLE 1 INSTRUCTIONS below exactly, independent of job A. The "lead" is the company named above.
+    JOB B, target_icp and ai_variable_1 (coordinated with JOB A). Follow the TARGET ICP & SERVICE OFFERED INSTRUCTIONS below so BOTH fields work together with JOB A. The "lead" is the company named above.
     
-    Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of the client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "an exact quote copied verbatim from the website text that supports x", "ai_variable_1": "..."}. If type is none, x, client_name, client_kind and evidence are empty strings. ai_variable_1 is always filled (the phrase, or 'services').
+    Return ONLY JSON: {"type": "case_study"|"achievement"|"none", "x": "...", "client_name": "name of the client company or brand for case_study, else empty", "client_kind": "company"|"person"|"", "evidence": "an exact quote copied verbatim from the website text that supports x", "target_icp": "...", "ai_variable_1": "..."}. If type is none, x, client_name, client_kind and evidence are empty strings. target_icp and ai_variable_1 are ALWAYS filled (target_icp fallback: 'businesses'; ai_variable_1 fallback: 'services').
     
-    VARIABLE 1 INSTRUCTIONS (the output goes in the ai_variable_1 field of the JSON above, as a plain string, not as a separate JSON object):
+    TARGET ICP & SERVICE OFFERED INSTRUCTIONS (these go into the target_icp and ai_variable_1 fields of the JSON above, as plain strings, not as separate JSON objects):
         CONTEXT:
-        Three parties exist in this workflow: the AGENCY (runs the campaign), the SENDER (the agency's client, who sends the outreach email), and the LEAD (the company being researched and emailed). As background only: the sender sells a done-for-you appointment-setting service to agencies like the lead, helping the lead get more customers. This describes the SENDER, not the lead. Do not assume the value you are looking for relates to the sender. The value you must find is always an attribute of the LEAD. You are enriching ONE lead at a time using ONLY the lead's website text provided below under INPUT (text already collected from the homepage and up to 5 inner pages of the lead's website). You cannot browse. Do not use outside knowledge and do not use LinkedIn.
+        Three parties exist in this workflow: the AGENCY (runs the campaign), the SENDER (the agency's client, who sends the outreach email), and the LEAD (the company being researched and emailed). As background only: the sender sells a done-for-you appointment-setting service to agencies like the lead, helping the lead get more customers. This describes the SENDER, not the lead. Do not assume the values you are looking for relate to the sender. Both values are always attributes of the LEAD. You are enriching ONE lead at a time using ONLY the lead's website text provided above (text already collected from the homepage and up to 5 inner pages of the lead's website). You cannot browse. Do not use outside knowledge and do not use LinkedIn.
     
-        OBJECTIVE:
-        Produce ONE bare phrase naming the specific service or offering that the lead itself sells. This phrase will be pasted verbatim into the token <<FILL_THIS>> inside fixed outreach sentences, and the surrounding wording will never be edited. Your phrase must read as natural, grammatical, lead-specific English in every sentence below once inserted.
+        EXACT EMAIL FRAMES (verbatim, do not alter):
+        [email body] If I could find you 15-25 <<TARGET_ICP>> ready to talk about <<SERVICE_OFFERED>> within the next 30 days, would you be open to a short conversation?
+        [follow-up 1] If I focused purely on <<TARGET_ICP>> already actively looking for your <<SERVICE_OFFERED>>, would a short call make sense this week?
     
-        INSTRUCTIONS:
-        The exact sentences your answer will be inserted into (verbatim, do not alter):
-        [email body] If I could get your agency in front of 15-25 qualified decision-makers ready to talk about <<FILL_THIS>> within the next 30 days, would you be open to a short conversation?
-        [follow-up 1] If I focused purely on decision-makers already actively looking for your <<FILL_THIS>>, would a short call make sense this week?
+        COORDINATION WITH JOB A (CRITICAL):
+        - When JOB A's type is "case_study": ANCHOR BOTH target_icp AND ai_variable_1 directly to the chosen case study so the opener and body read as one coherent email:
+          * target_icp = plural buyer/company type matching the client in that case study (2-4 words max, no commas; the more specific the better, e.g., "home service companies", "regional healthcare systems", "B2B SaaS brands", "local law firms", "commercial paving contractors", "airport parking operators" -- NEVER a single company name, NEVER singular).
+          * ai_variable_1 = the specific service delivered in that case study (2-4 words max, one core service or at most two short ones joined by "and" -- NEVER a 3-item comma list, no commas, e.g., "local SEO services", "paid search management", "brand and web design").
+        - When JOB A's type is "achievement" or "none": Extract the sharpest, most specific target_icp (who the lead wants to work with, plural, 2-4 words max) and ai_variable_1 (the core service the lead sells, 2-4 words max) from the website overall. Only fall back to broader terms (e.g., "B2B companies", "growing businesses") when the lead's site genuinely serves everyone broadly.
     
-        MARKER MEANING:
-        <<FILL_THIS>> is the ONE spot where your answer goes. You output ONLY the bare phrase that belongs there -- never the full sentence, never the marker itself. If a sentence set elsewhere contains <<other-slot>>, that marks a different value filled in by a separate step -- never write a value for that marker; only make sure your own answer reads correctly next to it. The << >> markers are NOT data columns -- never read them as inputs, unlike the website text provided below under INPUT, which IS the real input to read.
+        RULES FOR target_icp (fills <<TARGET_ICP>>):
+        - MUST be a plural buyer/company type, 2-4 words max (never singular, never a specific client company name, NO comma-separated lists, never a person's job title alone like "CEOs" unless paired with company type; company types like "B2B SaaS brands" or "manufacturing companies" are preferred).
+        - Bare phrase: NO leading article ('a' / 'an' / 'the'), NO trailing punctuation, NO quotes, NO markers, NO commas.
+        - Use natural casing: keep acronyms capitalized (e.g. 'B2B', 'SaaS', 'HVAC', 'CPG'); keep ordinary nouns lowercase.
+        - Do NOT repeat fixed words touching the blank ('15-25', 'ready', 'purely', 'on', 'already').
+        - FALLBACK: if genuinely unknown or nothing passes the frame check, output 'businesses'.
     
-        STEP 1 -- CATEGORY CHECK (silent):
-        Two clues fix the category: (a) the HEAD NOUN behind this field is 'service' -- the lead's own service or offering; (b) the words touching <<FILL_THIS>> in the sentences above: 'decision-makers ready to talk about <<FILL_THIS>>' (someone else wants to discuss it) and 'decision-makers already actively looking for your <<FILL_THIS>>' (the word 'your' confirms it belongs to the lead). Both clues agree: the blank is the lead's own specific service or offering, not the lead's customers, not the lead's industry label alone, not an abstract outcome. If clues ever conflict, trust the sentence wording and note the mismatch in the description field.
+        RULES FOR ai_variable_1 (fills <<SERVICE_OFFERED>>):
+        - Bare phrase naming the specific service or offering the lead sells (the service delivered in the case study when type is "case_study", or the lead's core service overall otherwise).
+        - MUST be 2-4 words max: one core service, or at most two short ones joined by "and" -- NEVER a comma-separated list (no commas at all).
+        - NO leading article ('a' / 'an' / 'the'), NO trailing punctuation, NO quotes, NO markers.
+        - EXPLICITLY BANNED vague filler nouns: NEVER use 'solutions', 'solution', 'system', 'systems', 'operating system', 'action plans', 'action plan', 'customer acquisition', bare 'services', 'growth', 'success', or 'results'. Always name the concrete service (e.g., 'local SEO services', 'brand and web design', 'paid search management', 'content marketing', 'website development').
+        - Use natural casing: keep acronyms and brand names capitalized (e.g. 'SEO', 'PPC', 'HVAC', 'SaaS'); keep ordinary nouns lowercase.
+        - Must read naturally after 'talk about' AND after 'looking for your' (e.g., 'local SEO services', 'brand and web design', 'paid search campaigns').
+        - FALLBACK: only if genuinely nothing concrete exists on the site, output 'services'.
     
-        STEP 2 -- RESEARCH:
-        Read the lead's website text provided below under INPUT to identify the specific service(s) the lead sells -- look for named service lines, specializations, or offerings, not just a generic industry label. If the website text is missing or too thin, do not use any other source; apply the FALLBACK rule below. Pick the most specific, lead-particular service description available. If your candidate would read identically for every company in the campaign, it is too generic -- dig for what this specific lead actually sells.
-    
-        STEP 3 -- FORM THE CANDIDATE as a bare phrase (no leading article, no trailing punctuation).
-    
-        STEP 4 -- GRAMMAR FIT TEST (silent): Replace <<FILL_THIS>> with the candidate in EVERY sentence above and read each full sentence. It must be natural, grammatical English: correct singular/plural agreement, no doubled or missing article, correct fit after 'about' and after 'your', natural casing. The candidate must NOT repeat any fixed word already touching the blank (for example, do not start with 'qualified' or 'decision-makers' since those words are fixed in the surrounding text). If it fails in even one sentence, revise until it passes in all.
-    
-        STEP 5 -- LOGIC CHECK (silent): Plug the candidate into each sentence and confirm it makes sense, not just reads grammatically. The blank must be a service/offering the lead sells -- not who the lead serves, not an internal metric, not a vague abstraction. If it fails, fix the head noun to 'service(s)' or a specific offering name and keep the lead-specific detail as a modifier.
-    
-        STEP 6 -- SPECIFICITY TEST (silent): Reject vague marketing abstractions ('growth', 'success', 'solutions', 'results') and anything that would read identically for every lead in the campaign. Pick the concrete, lead-specific service the frame calls for.
-    
-        EXAMPLES (BAD -> GOOD):
-        1. Lead: a commercial roofing company. BAD: 'roofing' -- fails because 'looking for your roofing' reads like the physical material, not a service, so it answers the wrong question. GOOD: 'roofing services'. Verified in both sentences: 'ready to talk about roofing services within the next 30 days' and 'already actively looking for your roofing services' -- both read naturally.
-        2. Lead: a fleet logistics company. BAD: 'growth' -- too generic, a vague marketing abstraction that fits any company. GOOD: 'fleet maintenance services'.
-        3. Lead: an IT staffing firm. BAD: 'candidates' -- wrong kind of thing, this names who the lead supplies, not the service itself. GOOD: 'IT staffing solutions'.
-        4. Lead: a boutique accounting firm. BAD: 'qualified clients' -- repeats the fixed word 'qualified' already next to the blank and answers who the lead serves, not what it sells. GOOD: 'tax advisory services'.
-    
-        OUTPUT RULES:
-        - The ai_variable_1 must be a bare phrase with NO leading article ('a' / 'an' / 'the') and NO trailing punctuation.
-        - Format: see the single JSON object above.
-        - The ai_variable_1 must read as natural, grammatical English in EVERY sentence above once plugged into <<FILL_THIS>>, agreeing in number with the fixed words around the blank in each sentence.
-        - Use natural casing: keep acronyms and brand names capitalized (e.g. 'HVAC', 'SaaS'); keep ordinary nouns lowercase.
-        - The ai_variable_1 must be ONE short phrase that works in ALL sentences above at once. If no single value fits every sentence naturally, pick the most general wording that still reads correctly in every one.
-        - FALLBACK: if the value genuinely cannot be found from the website text provided below, or if no candidate passes both the GRAMMAR FIT TEST and the LOGIC CHECK, output the fallback phrase 'services', which still passes the GRAMMAR FIT TEST in every sentence above.
-        - Output just the value. No preamble, no quotes, no explanation, no markers.
-        - Put the value in the ai_variable_1 field of the single JSON object described above. Do not output a second JSON object.
+        SILENT GRAMMAR & COHERENCE CHECK:
+        Plug BOTH target_icp into <<TARGET_ICP>> AND ai_variable_1 into <<SERVICE_OFFERED>> in BOTH sentences above and read them aloud:
+        1. "If I could find you 15-25 <target_icp> ready to talk about <ai_variable_1> within the next 30 days, would you be open to a short conversation?"
+        2. "If I focused purely on <target_icp> already actively looking for your <ai_variable_1>, would a short call make sense this week?"
+        Both sentences must be natural, grammatical, specific English, and if type is "case_study", both must clearly match the client type and work done in x. Revise until both pass cleanly.
 
 inputs:
   - id: company
@@ -124,14 +115,19 @@ tasks:
     timeout: PT120S
     allowFailure: true
 
-  - id: build_result
+  - id: check_first
     type: io.kestra.plugin.graalvm.js.Eval
     outputs:
       - ok
+      - needs_retry
+      - reject_reason
+      - rejected_line
+      - first_raw_content
       - personalization
       - personalization_source
       - case_study_line
       - achievement_line
+      - target_icp
       - variable_1
       - research_json
       - input_tokens
@@ -166,23 +162,16 @@ tasks:
         return s;
       }
       function clean(s) { return stripQuotes(String(s || '').replace(/\s+/g, ' ').trim()); }
-
-      // Blank, "empty box", "nothing", "N/A" (any case, trailing punctuation ignored) count as empty.
       function isEmptyish(s) {
         var t = String(s || '').toLowerCase().replace(/[\s.!?]+$/g, '').trim();
         return t === '' || t === 'empty box' || t === 'nothing' || t === 'n/a' || t === 'null' || t.indexOf('empty box') >= 0;
       }
-
-      // Placeholder client names that the prompts forbid. Single-letter ones need the capital letter, so "company a decade" is not caught.
       var BANNED = [/\bxyz corp/i, /\bacme\b/i, /\b[Cc]lient A\b/, /\b[Cc]ompany A\b/, /\b[Cc]ompany X\b/, /\b[Cc]ompany Y\b/,
                     /\ban unknown client\b/i, /\bblind works\b/i, /\babc corp/i, /\babc industry\b/i, /\b[Cc]lient B\b/];
       function isBanned(s) {
         for (var i = 0; i < BANNED.length; i++) { if (BANNED[i].test(s)) return true; }
         return false;
       }
-
-
-      // Every number-like token in a line must also appear in the site text (commas, case, $ and spacing ignored).
       function normNum(t) {
         return String(t || '').toLowerCase().replace(/\u00d7/g, 'x')
           .replace(/(\d),(?=\d)/g, '$1').replace(/(\d),(?=\d)/g, '$1')
@@ -201,7 +190,6 @@ tasks:
         }
         return numTokens(line).every(function (k) { return SITE_NUMS[k] === true; });
       }
-      // An achievement that only says what the company offers, with no digit and no proper noun, is filler. "free ..." is an offer.
       function isGenericAchievement(s) {
         var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
         if (/\bfree\b/i.test(body)) return true;
@@ -210,30 +198,26 @@ tasks:
         if (hasDigit || hasProper) return false;
         return /\b(offer|offers|offering|offered|provide|provides|providing|specializ\w*|specialis\w*|services?|solutions?|help|helps|helping|focus\w*)\b/i.test(body);
       }
-
-      // v4 safety net: weak "achievements" (tenure, personal history, origin stories, services, offers, unnamed awards).
-      // HARD patterns are always weak. SOFT patterns (a "since YEAR" tenure tag, "countries", travel) are weak only when
-      // the line has no named client or brand, no named award, and no number-led scale figure.
       var HARD_WEAK = [
         /\b(?:\d+\+?|over \d+|more than \d+|nearly \d+|almost \d+)\s*(?:years?|yrs?|decades?)\b/i,
         /\b(?:years?|decades?) of (?:experience|expertise|industry)/i,
         /\b(?:in business|in the industry|experience in)\b/i,
         /\bfirst in (?:my|your|his|her|their|the) family\b/i,
         /\bgraduat/i, /\bdegree\b/i, /\buniversity\b/i, /\bcollege\b/i,
-        /\blaunched as\b/i, /\bfounded\b/i, /\bfounder[- ]led\b/i, /\bstarted (?:as|in|out)\b/i, /\bbegan as\b/i, /\bborn\b/i
+        /\blaunched as\b/i, /\bfounded\b/i, /\bfounder[- ]led\b/i, /\bstarted (?:as|in|out)\b/i, /\bstarted\s+\S+(?:\s+\S+)?\s+in\s+(?:19|20)\d\d\b/i, /\bbegan as\b/i, /\bborn\b/i,
+        /\b(?:google|bing|meta|hubspot|shopify|facebook)\b.{0,25}\b(?:certified|partner)\b/i
       ];
       var SOFT_WEAK = [
         /\bsince (?:19|20)\d\d\b/i,
+        /\bover (?:a|the past|the last) decade\b/i,
         /\bcountries\b/i, /\bpassport\b/i, /\btravel/i, /\bvisited\b/i, /\blived in\b/i
       ];
-      // Offer / service lines: weak even when they contain a digit ("offer streaming ads ... 30% less").
       var OFFER_WEAK = [
         /\byou (?:offer|provide|specializ\w*|specialis\w*|deliver)\b/i,
         /\d\s*%\s*(?:less|more|cheaper)\b/i
       ];
       var AWARD_WORDS = /\b(?:winner|won|award|awards|awarded|award-winning|honou?r|recogni[sz]ed)\b/i;
       function hasNamedThing(body) {
-        // Capitalised words that are not just a place after "in/across/based in ...".
         var t = body.replace(/\b(?:across|throughout|around|based in)\s+[A-Z][A-Za-z.\-']*(?:\s+[A-Z][A-Za-z.\-']*)*/g, ' ');
         return /(?:^|[\s(])[A-Z][A-Za-z0-9&.\-']*/.test(t);
       }
@@ -252,17 +236,62 @@ tasks:
         for (i = 0; i < SOFT_WEAK.length; i++) {
           if (SOFT_WEAK[i].test(body) && !(named || scale)) return true;
         }
-        // winner / award talk needs a proper-noun award name (a capitalised word or digit-led name).
         if (hasAward && !named) return true;
         return false;
       }
 
-      function alnum(s) {
-        return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      // Case study quality gate: must have a concrete quantified metric for a commercial client, not vague deliverable fluff.
+      var CS_FLUFF = [
+        /\bstreamlin\w* (?:their )?online presence\b/i,
+        /\bbetter functionality\b/i,
+        /\bhigh-performing (?:digital )?platform\b/i,
+        /\bprofessional website\b/i,
+        /\bnew (?:user-focused )?(?:website|site)\b/i,
+        /\bminimalistic logo\b/i,
+        /\bpackaging design\b/i,
+        /\boutperform competitors\b/i,
+        /\bmassive jump in\b/i,
+        /\bgain(?:ing)? (?:new|more) clients\b/i,
+        /\bincreased? website traffic\b/i,
+        /\btracked events\b/i,
+        /\bthe solo lawyer\b/i
+      ];
+      var CS_NON_COMMERCIAL = /\b(?:cub scout|boy scout|girl scout|motorhome|wedding|bar mitzvah|childcare|daycare|pta\b|church youth)\b/i;
+      function escapeRegExp(str) { return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+      function weakCaseStudyReason(line, client) {
+        var body = line.replace(/^I saw you\s+/i, '').replace(/,?\s*impressive\.?$/i, '');
+        if (CS_NON_COMMERCIAL.test(line)) return 'non-commercial or personal client/project';
+        for (var i = 0; i < CS_FLUFF.length; i++) {
+          if (CS_FLUFF[i].test(body)) return 'vague case study fluff without concrete result';
+        }
+        // Remove client name and standalone calendar years before checking for a real metric digit.
+        var metricText = body;
+        if (client) {
+          metricText = metricText.replace(new RegExp(escapeRegExp(client), 'ig'), ' ');
+        }
+        metricText = metricText.replace(/\b(?:19|20)\d\d\b/g, ' ');
+        if (!/\d/.test(metricText)) return 'case study lacks a concrete quantified metric';
+        // Catch embarrassingly small revenue/sales claims (< $10,000 with no k/m/b suffix).
+        if (/\b(?:revenue|sales)\b/i.test(metricText)) {
+          var dm = metricText.match(/\$\s*(\d[\d,]*(?:\.\d+)?)(?!\s*[kmbKMB])/);
+          if (dm) {
+            var val = parseFloat(dm[1].replace(/,/g, ''));
+            if (!isNaN(val) && val < 10000) return 'case study revenue figure too small ($' + dm[1] + ')';
+          }
+        }
+        return '';
       }
-      function squash(s) { return String(s || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, ' ').trim(); }
 
-      // Client name matching. Strip possessives, suffixes (Inc, LLC, Co, Company, Corp, Ltd) and punctuation.
+      function alnum(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ''); }
+      function stripMdLinks(s) { return String(s || '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'); }
+      var SITE_ALNUM = null;
+      function evidenceInSite(ev) {
+        if (!ev) return false;
+        if (SITE_ALNUM === null) SITE_ALNUM = alnum(stripMdLinks(SITE_TEXT));
+        var segs = stripMdLinks(ev).split(/\s*(?:\.\.\.|…)\s*/).filter(function (seg) { return alnum(seg).length >= 8; });
+        if (segs.length === 0) return false;
+        return segs.every(function (seg) { return SITE_ALNUM.indexOf(alnum(seg)) >= 0; });
+      }
       var SUFFIX = {inc: 1, llc: 1, co: 1, company: 1, corp: 1, corporation: 1, ltd: 1, limited: 1, the: 1, and: 1, of: 1};
       function nameWords(n) {
         return String(n || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/s'(?=\s|$)/g, 's')
@@ -273,7 +302,6 @@ tasks:
         String(text || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).forEach(function (w) { o[w] = true; });
         return o;
       }
-      // True when the first distinctive word of the name (3+ characters) is a whole word of the text.
       function nameIn(name, text) {
         var w = nameWords(name).filter(function (x) { return x.length >= 3; });
         if (w.length === 0) return false;
@@ -287,7 +315,9 @@ tasks:
         return SITE_WORDS[w[0]] === true;
       }
 
-      var res = {ok: false, personalization: GENERIC, personalization_source: 'generic', case_study_line: '', achievement_line: '', variable_1: 'services',
+      var res = {ok: false, needs_retry: false, reject_reason: '', rejected_line: '', first_raw_content: '',
+                 personalization: GENERIC, personalization_source: 'generic', case_study_line: '', achievement_line: '',
+                 target_icp: 'businesses', variable_1: 'services',
                  research_json: '', input_tokens: 0, output_tokens: 0, cost_usd: 0, error: ''};
       if (!SITE) { res.error = 'site_text is empty, no call was made'; return res; }
       if (CODE === null || CODE === undefined) { res.error = 'call: no response (task failed before or during the request: missing secret, timeout or connection error)'; return res; }
@@ -310,17 +340,46 @@ tasks:
       var txt = (ch && ch.message && typeof ch.message.content === 'string') ? ch.message.content : null;
       if (txt === null) { res.error = 'call: no content in reply'; return res; }
       if (ch.finish_reason === 'length') { res.error = 'call: reply cut off at max_tokens'; return res; }
-      var o = parseJson(txt.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
+      var cleanedTxt = txt.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      var o = parseJson(cleanedTxt);
       if (!o || typeof o !== 'object') { res.error = 'call: reply is not JSON'; return res; }
       res.ok = true;
+      res.first_raw_content = cleanedTxt;
       res.research_json = JSON.stringify(o);
-      var errors = [];
 
-      // Variable 1: same checks as personalize_company (clean, empty/banned, no marker, max 6 words), fallback 'services'.
-      var cand = clean(typeof o.ai_variable_1 === 'string' ? o.ai_variable_1 : '').replace(/[\s.,;:!?]+$/g, '').trim();
-      if (cand !== '' && !isEmptyish(cand) && !isBanned(cand) && cand.indexOf('<<') < 0 && cand.split(' ').length <= 6) res.variable_1 = cand;
+      function weakVariable1Reason(cand) {
+        if (cand === '' || isEmptyish(cand)) return 'empty';
+        if (isBanned(cand)) return 'banned placeholder';
+        if (cand.toLowerCase() === 'services') return 'bare generic services';
+        if (cand.indexOf(',') >= 0) return 'contains comma list';
+        if (cand.indexOf('<<') >= 0) return 'contains template marker';
+        if (cand.split(/\s+/).length > 5) return 'too long (> 5 words)';
+        if (/\b(?:solutions?|systems?|operating system|action plans?|customer acquisition)\b/i.test(cand)) return 'vague filler noun';
+        return '';
+      }
+      function weakIcpReason(cand) {
+        if (cand === '' || isEmptyish(cand)) return 'empty';
+        if (isBanned(cand)) return 'banned placeholder';
+        if (cand.indexOf(',') >= 0) return 'contains comma list';
+        if (cand.indexOf('<<') >= 0) return 'contains template marker';
+        if (cand.split(/\s+/).length > 5) return 'too long (> 5 words)';
+        return '';
+      }
 
-      // Opener line.
+      var icpCand = clean(typeof o.target_icp === 'string' ? o.target_icp : '')
+        .replace(/^(?:a|an|the)\s+/i, '')
+        .replace(/[\s.,;:!?]+$/g, '')
+        .trim();
+      var icpWhy = weakIcpReason(icpCand);
+      if (icpWhy === '') res.target_icp = icpCand;
+
+      var cand = clean(typeof o.ai_variable_1 === 'string' ? o.ai_variable_1 : '')
+        .replace(/^(?:a|an|the)\s+/i, '')
+        .replace(/[\s.,;:!?]+$/g, '')
+        .trim();
+      var v1Why = weakVariable1Reason(cand);
+      if (v1Why === '') res.variable_1 = cand;
+
       var type = String(o.type || 'none');
       var x = clean(o.x), client = clean(o.client_name), kind = String(o.client_kind || '').toLowerCase(), ev = clean(o.evidence);
       var why = '';
@@ -329,7 +388,7 @@ tasks:
       else if (type !== 'case_study' && type !== 'achievement') { why = 'bad type'; }
       else {
         line = 'I saw you ' + x.replace(/^I saw you\s+/i, '').replace(/,?\s*impressive\.?$/i, '') + ', impressive.';
-        if (ev === '' || alnum(SITE_TEXT).indexOf(alnum(ev)) < 0) why = 'evidence quote not in site text';
+        if (ev === '' || !evidenceInSite(ev)) why = 'evidence quote not in site text';
         else if (isBanned(line)) why = 'placeholder client';
         else if (!numbersInSite(line)) why = 'number not in site text';
         else if (type === 'case_study') {
@@ -338,6 +397,10 @@ tasks:
           else if (!nameInSite(client)) why = 'client name not in site text';
           else if (!nameIn(client, line)) why = 'client name not in line';
           else if (line.length > 110) why = 'too long (case study > 110)';
+          else {
+            var csWeak = weakCaseStudyReason(line, client);
+            if (csWeak) why = csWeak;
+          }
         } else {
           if (line.length > 120) why = 'too long (achievement > 120)';
           else if (isGenericAchievement(line)) why = 'generic achievement';
@@ -348,11 +411,388 @@ tasks:
         res.personalization = line;
         res.personalization_source = type;
         if (type === 'case_study') res.case_study_line = line; else res.achievement_line = line;
-      } else if (why !== 'model said none') {
-        errors.push('line check: ' + why + ' (model wrote: ' + line.slice(0, 120) + ')');
       }
-      // Errors list stays short; a failed check is information, the call itself was fine.
-      res.error = errors.join('; ');
+      var reasons = [];
+      if (why !== '' && why !== 'model said none') reasons.push('opener: ' + why);
+      if (icpWhy !== '') reasons.push('target_icp: ' + icpWhy + (icpCand ? ' ("' + icpCand + '")' : ''));
+      if (v1Why !== '') reasons.push('ai_variable_1: ' + v1Why + (cand ? ' ("' + cand + '")' : ''));
+      if (reasons.length > 0) {
+        res.needs_retry = true;
+        res.reject_reason = reasons.join('; ');
+        res.rejected_line = line.slice(0, 120);
+        res.error = 'pass1 rejected: ' + res.reject_reason + (line ? ' (model wrote: ' + line.slice(0, 120) + ')' : '');
+      }
+      return res;
+      })
+
+  - id: retry_call
+    type: io.kestra.plugin.core.http.Request
+    runIf: "{{ outputs.check_first.outputs.needs_retry == true }}"
+    uri: https://api.deepseek.com/chat/completions
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('DEEPSEEK_API_KEY') }}"
+    body: |
+      {{ {
+        "model": vars.model,
+        "temperature": 0.2,
+        "max_tokens": 500,
+        "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_object"},
+        "messages": [
+          {"role": "user", "content": "Company = " ~ (inputs.company | trim) ~ vars.nl ~ "Website: " ~ (inputs.domain | trim) ~ vars.nl ~ vars.nl ~ "WEBSITE TEXT:" ~ vars.nl ~ inputs.site_text ~ vars.nl ~ vars.nl ~ "=====" ~ vars.nl ~ vars.instructions},
+          {"role": "assistant", "content": outputs.check_first.outputs.first_raw_content},
+          {"role": "user", "content": "Your pass 1 output had issue(s): " ~ outputs.check_first.outputs.reject_reason ~ ". Fix ALL rejected field(s) while keeping any passing field(s) intact (unless you pick a new opener, in which case re-align target_icp and ai_variable_1 to it). Reminder: if opener was rejected, pick a DIFFERENT stronger case_study with a real quantified metric for a named commercial client, or a concrete company achievement (named award, notable brand client, or scale figure), or type='none'. target_icp MUST be 2-4 words max (plural buyer/company type, no commas). ai_variable_1 MUST be 2-4 words max (one concrete service or two short ones joined by 'and', no commas, never bare 'services', 'solutions', 'system(s)', 'operating system', 'action plans', or 'customer acquisition'). Return ONLY the same JSON format."}
+        ]
+      } | toJson }}
+    options:
+      allowFailed: true
+      timeout:
+        readIdleTimeout: PT100S
+    timeout: PT120S
+    allowFailure: true
+
+  - id: build_result
+    type: io.kestra.plugin.graalvm.js.Eval
+    outputs:
+      - ok
+      - personalization
+      - personalization_source
+      - case_study_line
+      - achievement_line
+      - target_icp
+      - variable_1
+      - research_json
+      - input_tokens
+      - output_tokens
+      - cost_usd
+      - error
+    script: |
+      (function() {
+      var FIRST = {
+        ok: {{ outputs.check_first.outputs.ok | toJson }},
+        needs_retry: {{ outputs.check_first.outputs.needs_retry | toJson }},
+        personalization: {{ outputs.check_first.outputs.personalization | toJson }},
+        personalization_source: {{ outputs.check_first.outputs.personalization_source | toJson }},
+        case_study_line: {{ outputs.check_first.outputs.case_study_line | toJson }},
+        achievement_line: {{ outputs.check_first.outputs.achievement_line | toJson }},
+        target_icp: {{ outputs.check_first.outputs.target_icp | toJson }},
+        variable_1: {{ outputs.check_first.outputs.variable_1 | toJson }},
+        research_json: {{ outputs.check_first.outputs.research_json | toJson }},
+        input_tokens: Number({{ outputs.check_first.outputs.input_tokens | toJson }}) || 0,
+        output_tokens: Number({{ outputs.check_first.outputs.output_tokens | toJson }}) || 0,
+        cost_usd: Number({{ outputs.check_first.outputs.cost_usd | toJson }}) || 0,
+        error: String({{ outputs.check_first.outputs.error | toJson }} || '')
+      };
+      if (!FIRST.needs_retry) {
+        return {
+          ok: FIRST.ok,
+          personalization: FIRST.personalization,
+          personalization_source: FIRST.personalization_source,
+          case_study_line: FIRST.case_study_line,
+          achievement_line: FIRST.achievement_line,
+          target_icp: FIRST.target_icp,
+          variable_1: FIRST.variable_1,
+          research_json: FIRST.research_json,
+          input_tokens: FIRST.input_tokens,
+          output_tokens: FIRST.output_tokens,
+          cost_usd: FIRST.cost_usd,
+          error: FIRST.error
+        };
+      }
+
+      var SITE_TEXT = {{ inputs.site_text | toJson }};
+      var BODY = {{ (outputs.retry_call.body ?? null) | toJson }};
+      var CODE = {{ (outputs.retry_call.code ?? null) | toJson }};
+      var P_IN = parseFloat({{ vars.price_input_usd_per_million | toJson }});
+      var P_HIT = parseFloat({{ vars.price_cache_hit_usd_per_million | toJson }});
+      var P_OUT = parseFloat({{ vars.price_output_usd_per_million | toJson }});
+      var GENERIC = 'I was just checking out your website and I had a quick question.';
+      function parseJson(s) {
+        if (typeof s === 'string') { try { return JSON.parse(s); } catch (e) { return null; } }
+        return s;
+      }
+      var QUOTES = ['"', "'", '`', '“', '”', '‘', '’'];
+      function stripQuotes(s) {
+        s = String(s || '').trim();
+        var changed = true;
+        while (changed && s.length >= 2) {
+          changed = false;
+          if (QUOTES.indexOf(s.charAt(0)) >= 0 && QUOTES.indexOf(s.charAt(s.length - 1)) >= 0) {
+            s = s.slice(1, -1).trim();
+            changed = true;
+          }
+        }
+        return s;
+      }
+      function clean(s) { return stripQuotes(String(s || '').replace(/\s+/g, ' ').trim()); }
+      function isEmptyish(s) {
+        var t = String(s || '').toLowerCase().replace(/[\s.!?]+$/g, '').trim();
+        return t === '' || t === 'empty box' || t === 'nothing' || t === 'n/a' || t === 'null' || t.indexOf('empty box') >= 0;
+      }
+      var BANNED = [/\bxyz corp/i, /\bacme\b/i, /\b[Cc]lient A\b/, /\b[Cc]ompany A\b/, /\b[Cc]ompany X\b/, /\b[Cc]ompany Y\b/,
+                    /\ban unknown client\b/i, /\bblind works\b/i, /\babc corp/i, /\babc industry\b/i, /\b[Cc]lient B\b/];
+      function isBanned(s) {
+        for (var i = 0; i < BANNED.length; i++) { if (BANNED[i].test(s)) return true; }
+        return false;
+      }
+      function normNum(t) {
+        return String(t || '').toLowerCase().replace(/\u00d7/g, 'x')
+          .replace(/(\d),(?=\d)/g, '$1').replace(/(\d),(?=\d)/g, '$1')
+          .replace(/(\d)\s*(?:million|mil)\b/g, '$1m').replace(/(\d)\s*(?:thousand)\b/g, '$1k').replace(/(\d)\s*(?:billion)\b/g, '$1b')
+          .replace(/(\d)\s+(%|x\b)/g, '$1$2').replace(/\$/g, '');
+      }
+      function numTokens(t) {
+        var m = normNum(t).match(/\d+(?:\.\d+)?(?:%|x|k|m|b)?(?![a-z0-9])/g);
+        return m || [];
+      }
+      var SITE_NUMS = null;
+      function numbersInSite(line) {
+        if (SITE_NUMS === null) {
+          SITE_NUMS = {};
+          numTokens(SITE_TEXT).forEach(function (k) { SITE_NUMS[k] = true; });
+        }
+        return numTokens(line).every(function (k) { return SITE_NUMS[k] === true; });
+      }
+      function isGenericAchievement(s) {
+        var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
+        if (/\bfree\b/i.test(body)) return true;
+        var hasDigit = /\d/.test(body);
+        var hasProper = /(^|[\s(])[A-Z][A-Za-z]+/.test(body);
+        if (hasDigit || hasProper) return false;
+        return /\b(offer|offers|offering|offered|provide|provides|providing|specializ\w*|specialis\w*|services?|solutions?|help|helps|helping|focus\w*)\b/i.test(body);
+      }
+      var HARD_WEAK = [
+        /\b(?:\d+\+?|over \d+|more than \d+|nearly \d+|almost \d+)\s*(?:years?|yrs?|decades?)\b/i,
+        /\b(?:years?|decades?) of (?:experience|expertise|industry)/i,
+        /\b(?:in business|in the industry|experience in)\b/i,
+        /\bfirst in (?:my|your|his|her|their|the) family\b/i,
+        /\bgraduat/i, /\bdegree\b/i, /\buniversity\b/i, /\bcollege\b/i,
+        /\blaunched as\b/i, /\bfounded\b/i, /\bfounder[- ]led\b/i, /\bstarted (?:as|in|out)\b/i, /\bstarted\s+\S+(?:\s+\S+)?\s+in\s+(?:19|20)\d\d\b/i, /\bbegan as\b/i, /\bborn\b/i,
+        /\b(?:google|bing|meta|hubspot|shopify|facebook)\b.{0,25}\b(?:certified|partner)\b/i
+      ];
+      var SOFT_WEAK = [
+        /\bsince (?:19|20)\d\d\b/i,
+        /\bover (?:a|the past|the last) decade\b/i,
+        /\bcountries\b/i, /\bpassport\b/i, /\btravel/i, /\bvisited\b/i, /\blived in\b/i
+      ];
+      var OFFER_WEAK = [
+        /\byou (?:offer|provide|specializ\w*|specialis\w*|deliver)\b/i,
+        /\d\s*%\s*(?:less|more|cheaper)\b/i
+      ];
+      var AWARD_WORDS = /\b(?:winner|won|award|awards|awarded|award-winning|honou?r|recogni[sz]ed)\b/i;
+      function hasNamedThing(body) {
+        var t = body.replace(/\b(?:across|throughout|around|based in)\s+[A-Z][A-Za-z.\-']*(?:\s+[A-Z][A-Za-z.\-']*)*/g, ' ');
+        return /(?:^|[\s(])[A-Z][A-Za-z0-9&.\-']*/.test(t);
+      }
+      function hasScaleFigure(body) {
+        var t = body.replace(/\bsince (?:19|20)\d\d\b/ig, ' ');
+        return /(?:^|[\s(\$])\d[\d,.]*\+?[MKBmkb]?\s+[A-Za-z]/.test(t);
+      }
+      function isWeakAchievement(s) {
+        var body = s.replace(/^I saw you/, '').replace(/, impressive\.$/, '');
+        var i;
+        for (i = 0; i < OFFER_WEAK.length; i++) { if (OFFER_WEAK[i].test(s)) return true; }
+        for (i = 0; i < HARD_WEAK.length; i++) { if (HARD_WEAK[i].test(body)) return true; }
+        var hasAward = AWARD_WORDS.test(body);
+        var named = hasNamedThing(body);
+        var scale = hasScaleFigure(body);
+        for (i = 0; i < SOFT_WEAK.length; i++) {
+          if (SOFT_WEAK[i].test(body) && !(named || scale)) return true;
+        }
+        if (hasAward && !named) return true;
+        return false;
+      }
+      var CS_FLUFF = [
+        /\bstreamlin\w* (?:their )?online presence\b/i,
+        /\bbetter functionality\b/i,
+        /\bhigh-performing (?:digital )?platform\b/i,
+        /\bprofessional website\b/i,
+        /\bnew (?:user-focused )?(?:website|site)\b/i,
+        /\bminimalistic logo\b/i,
+        /\bpackaging design\b/i,
+        /\boutperform competitors\b/i,
+        /\bmassive jump in\b/i,
+        /\bgain(?:ing)? (?:new|more) clients\b/i,
+        /\bincreased? website traffic\b/i,
+        /\btracked events\b/i,
+        /\bthe solo lawyer\b/i
+      ];
+      var CS_NON_COMMERCIAL = /\b(?:cub scout|boy scout|girl scout|motorhome|wedding|bar mitzvah|childcare|daycare|pta\b|church youth)\b/i;
+      function escapeRegExp(str) { return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+      function weakCaseStudyReason(line, client) {
+        var body = line.replace(/^I saw you\s+/i, '').replace(/,?\s*impressive\.?$/i, '');
+        if (CS_NON_COMMERCIAL.test(line)) return 'non-commercial or personal client/project';
+        for (var i = 0; i < CS_FLUFF.length; i++) {
+          if (CS_FLUFF[i].test(body)) return 'vague case study fluff without concrete result';
+        }
+        var metricText = body;
+        if (client) {
+          metricText = metricText.replace(new RegExp(escapeRegExp(client), 'ig'), ' ');
+        }
+        metricText = metricText.replace(/\b(?:19|20)\d\d\b/g, ' ');
+        if (!/\d/.test(metricText)) return 'case study lacks a concrete quantified metric';
+        if (/\b(?:revenue|sales)\b/i.test(metricText)) {
+          var dm = metricText.match(/\$\s*(\d[\d,]*(?:\.\d+)?)(?!\s*[kmbKMB])/);
+          if (dm) {
+            var val = parseFloat(dm[1].replace(/,/g, ''));
+            if (!isNaN(val) && val < 10000) return 'case study revenue figure too small ($' + dm[1] + ')';
+          }
+        }
+        return '';
+      }
+      function alnum(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ''); }
+      function stripMdLinks(s) { return String(s || '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'); }
+      var SITE_ALNUM = null;
+      function evidenceInSite(ev) {
+        if (!ev) return false;
+        if (SITE_ALNUM === null) SITE_ALNUM = alnum(stripMdLinks(SITE_TEXT));
+        var segs = stripMdLinks(ev).split(/\s*(?:\.\.\.|…)\s*/).filter(function (seg) { return alnum(seg).length >= 8; });
+        if (segs.length === 0) return false;
+        return segs.every(function (seg) { return SITE_ALNUM.indexOf(alnum(seg)) >= 0; });
+      }
+      var SUFFIX = {inc: 1, llc: 1, co: 1, company: 1, corp: 1, corporation: 1, ltd: 1, limited: 1, the: 1, and: 1, of: 1};
+      function nameWords(n) {
+        return String(n || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/s'(?=\s|$)/g, 's')
+          .replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(function (w) { return w !== '' && SUFFIX[w] !== 1; });
+      }
+      function wordsIn(text) {
+        var o = {};
+        String(text || '').toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/'s\b/g, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).forEach(function (w) { o[w] = true; });
+        return o;
+      }
+      function nameIn(name, text) {
+        var w = nameWords(name).filter(function (x) { return x.length >= 3; });
+        if (w.length === 0) return false;
+        return wordsIn(text)[w[0]] === true;
+      }
+      var SITE_WORDS = null;
+      function nameInSite(name) {
+        var w = nameWords(name).filter(function (x) { return x.length >= 3; });
+        if (w.length === 0) return false;
+        if (SITE_WORDS === null) SITE_WORDS = wordsIn(SITE_TEXT);
+        return SITE_WORDS[w[0]] === true;
+      }
+
+      var res = {
+        ok: FIRST.ok,
+        personalization: FIRST.personalization,
+        personalization_source: FIRST.personalization_source,
+        case_study_line: FIRST.case_study_line,
+        achievement_line: FIRST.achievement_line,
+        target_icp: FIRST.target_icp,
+        variable_1: FIRST.variable_1,
+        research_json: FIRST.research_json,
+        input_tokens: FIRST.input_tokens,
+        output_tokens: FIRST.output_tokens,
+        cost_usd: FIRST.cost_usd,
+        error: FIRST.error
+      };
+      var b = parseJson(BODY);
+      if (b && b.usage) {
+        var rIn = Number(b.usage.prompt_tokens) || 0;
+        var rOut = Number(b.usage.completion_tokens) || 0;
+        var rHit = Number(b.usage.prompt_cache_hit_tokens) || 0;
+        var rMiss = Number(b.usage.prompt_cache_miss_tokens);
+        if (isNaN(rMiss)) rMiss = rIn - rHit;
+        var rCost = Math.round(((rMiss * P_IN + rHit * P_HIT + rOut * P_OUT) / 1000000) * 100000000) / 100000000;
+        res.input_tokens += rIn;
+        res.output_tokens += rOut;
+        res.cost_usd = Math.round((res.cost_usd + rCost) * 100000000) / 100000000;
+      }
+      if (CODE !== 200 || !b || !b.choices || !b.choices.length) {
+        res.error = (res.error ? res.error + '; ' : '') + 'retry HTTP ' + String(CODE);
+        return res;
+      }
+      var ch = b.choices[0];
+      var txt = (ch && ch.message && typeof ch.message.content === 'string') ? ch.message.content : null;
+      if (!txt || ch.finish_reason === 'length') {
+        res.error = (res.error ? res.error + '; ' : '') + 'retry empty/cut off';
+        return res;
+      }
+      var o = parseJson(txt.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
+      if (!o || typeof o !== 'object') {
+        res.error = (res.error ? res.error + '; ' : '') + 'retry not JSON';
+        return res;
+      }
+      res.research_json = JSON.stringify(o);
+
+      function weakVariable1Reason(cand) {
+        if (cand === '' || isEmptyish(cand)) return 'empty';
+        if (isBanned(cand)) return 'banned placeholder';
+        if (cand.toLowerCase() === 'services') return 'bare generic services';
+        if (cand.indexOf(',') >= 0) return 'contains comma list';
+        if (cand.indexOf('<<') >= 0) return 'contains template marker';
+        if (cand.split(/\s+/).length > 5) return 'too long (> 5 words)';
+        if (/\b(?:solutions?|systems?|operating system|action plans?|customer acquisition)\b/i.test(cand)) return 'vague filler noun';
+        return '';
+      }
+      function weakIcpReason(cand) {
+        if (cand === '' || isEmptyish(cand)) return 'empty';
+        if (isBanned(cand)) return 'banned placeholder';
+        if (cand.indexOf(',') >= 0) return 'contains comma list';
+        if (cand.indexOf('<<') >= 0) return 'contains template marker';
+        if (cand.split(/\s+/).length > 5) return 'too long (> 5 words)';
+        return '';
+      }
+
+      var icpCand = clean(typeof o.target_icp === 'string' ? o.target_icp : '')
+        .replace(/^(?:a|an|the)\s+/i, '')
+        .replace(/[\s.,;:!?]+$/g, '')
+        .trim();
+      var icpWhy = weakIcpReason(icpCand);
+      if (icpWhy === '') res.target_icp = icpCand;
+
+      var cand = clean(typeof o.ai_variable_1 === 'string' ? o.ai_variable_1 : '')
+        .replace(/^(?:a|an|the)\s+/i, '')
+        .replace(/[\s.,;:!?]+$/g, '')
+        .trim();
+      var v1Why = weakVariable1Reason(cand);
+      if (v1Why === '') res.variable_1 = cand;
+
+      var type = String(o.type || 'none');
+      var x = clean(o.x), client = clean(o.client_name), kind = String(o.client_kind || '').toLowerCase(), ev = clean(o.evidence);
+      var why = '';
+      var line = '';
+      if (type === 'none' || x === '' || isEmptyish(x)) { why = 'model said none'; }
+      else if (type !== 'case_study' && type !== 'achievement') { why = 'bad type'; }
+      else {
+        line = 'I saw you ' + x.replace(/^I saw you\s+/i, '').replace(/,?\s*impressive\.?$/i, '') + ', impressive.';
+        if (ev === '' || !evidenceInSite(ev)) why = 'evidence quote not in site text';
+        else if (isBanned(line)) why = 'placeholder client';
+        else if (!numbersInSite(line)) why = 'number not in site text';
+        else if (type === 'case_study') {
+          if (client === '' || isBanned(client)) why = 'no client name';
+          else if (kind === 'person') why = 'client is a person';
+          else if (!nameInSite(client)) why = 'client name not in site text';
+          else if (!nameIn(client, line)) why = 'client name not in line';
+          else if (line.length > 110) why = 'too long (case study > 110)';
+          else {
+            var csWeak = weakCaseStudyReason(line, client);
+            if (csWeak) why = csWeak;
+          }
+        } else {
+          if (line.length > 120) why = 'too long (achievement > 120)';
+          else if (isGenericAchievement(line)) why = 'generic achievement';
+          else if (isWeakAchievement(line)) why = 'weak achievement';
+        }
+      }
+      var retryNotes = [];
+      if (why === '') {
+        res.personalization = line;
+        res.personalization_source = type;
+        res.case_study_line = (type === 'case_study') ? line : '';
+        res.achievement_line = (type === 'achievement') ? line : '';
+        retryNotes.push('opener=' + type);
+      } else if (why === 'model said none') {
+        retryNotes.push('opener=none');
+      } else {
+        retryNotes.push('opener rejected: ' + why);
+      }
+      if (icpWhy !== '') retryNotes.push('icp fallback (' + icpWhy + ')');
+      if (v1Why !== '') retryNotes.push('v1 fallback (' + v1Why + ')');
+      res.error = (res.error ? res.error + '; ' : '') + 'retry: ' + retryNotes.join(', ');
       return res;
       })
 
@@ -372,6 +812,9 @@ outputs:
   - id: achievement_line
     type: STRING
     value: "{{ outputs.build_result.outputs.achievement_line }}"
+  - id: target_icp
+    type: STRING
+    value: "{{ outputs.build_result.outputs.target_icp }}"
   - id: variable_1
     type: STRING
     value: "{{ outputs.build_result.outputs.variable_1 }}"

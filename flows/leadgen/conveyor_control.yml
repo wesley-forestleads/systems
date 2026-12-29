@@ -31,6 +31,14 @@ inputs:
     type: STRING
     defaults: dify-enriched
     description: Only people in this bucket of the list (used when action is on).
+  - id: s2_flow_id
+    type: STRING
+    defaults: s2_icp_companies
+    description: Stage 2 ICP flow id in forestleads.leadgen.
+  - id: s4_flow_id
+    type: STRING
+    defaults: s4_personalize_companies
+    description: Stage 4 personalization flow id in forestleads.leadgen.
 
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
@@ -47,13 +55,16 @@ tasks:
       email_cap: "{{ inputs.email_cap_usd }}"
       pers_cap: "{{ inputs.personalize_cap_usd }}"
       bucket: "{{ inputs.bucket }}"
+      s2_flow_id: "{{ inputs.s2_flow_id }}"
+      s4_flow_id: "{{ inputs.s4_flow_id }}"
     sql: |
-      INSERT INTO public.enrich_conveyor (list_id, enabled, bucket, email_cap_usd, personalize_cap_usd, started_at)
-      SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric), now()
+      INSERT INTO public.enrich_conveyor (list_id, enabled, bucket, email_cap_usd, personalize_cap_usd, s2_flow_id, s4_flow_id, started_at)
+      SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric), :s2_flow_id, :s4_flow_id, now()
       FROM public.lists l WHERE l.id = CAST(:list_id AS bigint)
       ON CONFLICT (list_id) DO UPDATE SET
         enabled = true, bucket = EXCLUDED.bucket,
         email_cap_usd = EXCLUDED.email_cap_usd, personalize_cap_usd = EXCLUDED.personalize_cap_usd,
+        s2_flow_id = EXCLUDED.s2_flow_id, s4_flow_id = EXCLUDED.s4_flow_id,
         started_at = now(), stopped_at = NULL, stop_reason = NULL,
         idle_s1 = 0, idle_s2 = 0, idle_s3 = 0, idle_s4 = 0, idle_s5 = 0, updated_at = now()
 

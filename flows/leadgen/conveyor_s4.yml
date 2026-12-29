@@ -39,7 +39,7 @@ tasks:
     fetchType: FETCH
     sql: |
       SELECT list_id, bucket, s1_batch, s2_batch, s3_batch, s4_batch, s1_conc, s2_conc, s3_conc, s4_conc,
-             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd
+             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd, COALESCE(NULLIF(btrim(s4_flow_id), ''), 's4_personalize_companies') AS s4_flow_id
       FROM public.enrich_conveyor
       WHERE enabled
       ORDER BY list_id
@@ -97,7 +97,7 @@ tasks:
       - id: run_stage
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.leadgen
-        flowId: s4_personalize_companies
+        flowId: "{{ fromJson(item.value).s4_flow_id }}"
         runIf: "{{ (outputs.size.row.allowed ?? 0) > 0 }}"
         wait: true
         transmitFailed: false

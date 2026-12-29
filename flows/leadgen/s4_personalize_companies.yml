@@ -141,6 +141,7 @@ tasks:
           - personalization_source
           - case_study_line
           - achievement_line
+          - target_icp
           - variable_1
           - research_json
           - input_tokens
@@ -159,6 +160,7 @@ tasks:
           var SRC = {{ (outputs.run_personalize.outputs.personalization_source ?? null) | toJson }};
           var CASE = {{ (outputs.run_personalize.outputs.case_study_line ?? null) | toJson }};
           var ACH = {{ (outputs.run_personalize.outputs.achievement_line ?? null) | toJson }};
+          var ICP = {{ (outputs.run_personalize.outputs.target_icp ?? null) | toJson }};
           var VAR1 = {{ (outputs.run_personalize.outputs.variable_1 ?? null) | toJson }};
           var RES = {{ (outputs.run_personalize.outputs.research_json ?? null) | toJson }};
           var TIN = {{ (outputs.run_personalize.outputs.input_tokens ?? null) | toJson }};
@@ -203,6 +205,7 @@ tasks:
             personalization_source: good ? clean(SRC) : '',
             case_study_line: good ? clean(CASE) : '',
             achievement_line: good ? clean(ACH) : '',
+            target_icp: good ? clean(ICP) : '',
             variable_1: good ? clean(VAR1) : '',
             research_json: good ? cleanJson(RES) : '',
             input_tokens: intStr(TIN),
@@ -228,6 +231,7 @@ tasks:
           personalization_source: "{{ outputs.build_row.outputs.personalization_source }}"
           case_study_line: "{{ outputs.build_row.outputs.case_study_line }}"
           achievement_line: "{{ outputs.build_row.outputs.achievement_line }}"
+          target_icp: "{{ outputs.build_row.outputs.target_icp }}"
           variable_1: "{{ outputs.build_row.outputs.variable_1 }}"
           research_json: "{{ outputs.build_row.outputs.research_json }}"
           input_tokens: "{{ outputs.build_row.outputs.input_tokens }}"
@@ -243,6 +247,7 @@ tasks:
             personalization_source = NULLIF(:personalization_source, ''),
             case_study_line = NULLIF(:case_study_line, ''),
             achievement_line = NULLIF(:achievement_line, ''),
+            target_icp = NULLIF(:target_icp, ''),
             variable_1 = NULLIF(:variable_1, ''),
             research_json = CAST(NULLIF(:research_json, '') AS jsonb),
             pers_input_tokens = CAST(NULLIF(:input_tokens, '') AS integer),
