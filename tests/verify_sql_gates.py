@@ -245,12 +245,55 @@ def check_target_icp() -> None:
     print(f"TARGET ICP CHECK PASSED: Alice={alice_cv}, Brian={brian_cv}")
 
 
+def probe_personalize() -> None:
+    lid = setup_fixture()
+    sample_site = (
+        "## https://alpha-agency.ci-fixture.invalid\n\n"
+        "Alpha Digital Agency is a B2B paid search agency. "
+        "Case Study: Alpha Digital Agency grew HubSpot's SQL pipeline 240% in 6 months through paid search management. "
+        "We specialize in paid search management and B2B SEO for B2B SaaS companies."
+    )
+    safe_site = sample_site.replace("'", "''")
+    psql(f"""
+    INSERT INTO public.enrich_companies (list_id, company_id, domain, company, scrape_status, site_text, icp_status, icp_fit)
+    SELECT {lid}, id, domain, name, 'OK', '{safe_site}', 'OK', true
+    FROM public.companies WHERE domain = 'alpha-agency.ci-fixture.invalid';
+
+    INSERT INTO public.enrich_people (list_id, contact_id, company_id, email_status, final_email, email_source)
+    SELECT {lid}, ct.id, ct.company_id, 'OK', 'alice@alpha-agency.ci-fixture.invalid', 'apollo'
+    FROM public.contacts ct
+    JOIN public.companies co ON co.id = ct.company_id
+    WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'alpha-agency.ci-fixture.invalid';
+    """)
+    r = kd.run_flow(
+        "forestleads.leadgen",
+        "s4_personalize_companies",
+        {"list_id": lid, "batch_size": 1, "concurrency": 1},
+    )
+    assert r["state"] == "SUCCESS", f"s4_personalize_companies probe failed: {r}"
+    rows = psql_json(
+        f"SELECT pers_status, personalization, personalization_source, target_icp, variable_1, pers_cost_usd, pers_error "
+        f"FROM public.enrich_companies WHERE list_id = {lid} AND domain = 'alpha-agency.ci-fixture.invalid';"
+    )
+    assert len(rows) == 1, f"Expected 1 personalized row, got {rows}"
+    outs = rows[0]
+    assert outs["pers_status"] == "OK", f"Expected pers_status=OK, got: {outs}"
+    assert (outs["personalization"] or "").startswith("I "), f"Unexpected personalization: {outs}"
+    assert outs["target_icp"], f"Missing target_icp: {outs}"
+    assert outs["variable_1"], f"Missing variable_1: {outs}"
+    print(
+        f"PERSONALIZE PROBE PASSED: status={outs['pers_status']}, src={outs['personalization_source']}, "
+        f"opener={outs['personalization']!r}, icp={outs['target_icp']!r}, v1={outs['variable_1']!r}, cost=${outs['pers_cost_usd']}"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
     ap.add_argument("--cleanup-fixture", action="store_true")
     ap.add_argument("--check-hygiene", action="store_true")
     ap.add_argument("--check-target-icp", action="store_true")
+    ap.add_argument("--probe-personalize", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -262,6 +305,9 @@ def main() -> int:
         ran = True
     if args.check_target_icp:
         check_target_icp()
+        ran = True
+    if args.probe_personalize:
+        probe_personalize()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()
