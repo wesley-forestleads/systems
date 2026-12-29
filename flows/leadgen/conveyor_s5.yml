@@ -26,9 +26,10 @@ variables:
   pers_usd_per_company: "0.006"
 
 triggers:
-  - id: every_2_minutes
+  - id: every_2_minutes_odd
     type: io.kestra.plugin.core.trigger.Schedule
-    cron: "*/2 * * * *"
+    cron: "1-59/2 * * * *"
+    recoverMissedSchedules: NONE
 
 tasks:
   - id: lists
@@ -116,10 +117,12 @@ tasks:
               updated_at = now()
             WHERE c.list_id = CAST(:list_id AS bigint) AND c.enabled
               AND COALESCE(c.stop_reason, '') NOT LIKE '%cap reached%'
-              AND c.idle_s1 >= c.idle_checks AND c.idle_s2 >= c.idle_checks AND c.idle_s3 >= c.idle_checks
+              AND c.idle_s1 >= c.idle_checks AND c.idle_s1b >= c.idle_checks
+              AND c.idle_s2 >= c.idle_checks AND c.idle_s3 >= c.idle_checks
               AND c.idle_s4 >= c.idle_checks AND c.idle_s5 >= c.idle_checks
               AND NOT EXISTS (SELECT 1 FROM public.enrich_companies e WHERE e.list_id = c.list_id
-                              AND ((e.scrape_status = 'ERROR' AND e.scrape_retries = 0)
+                              AND (e.scrape_status = 'FALLBACK'
+                                OR (e.scrape_status = 'ERROR' AND e.scrape_retries = 0)
                                 OR (e.icp_status = 'ERROR' AND e.icp_retries = 0)
                                 OR (e.pers_status = 'ERROR' AND e.pers_retries = 0)))
               AND NOT EXISTS (SELECT 1 FROM public.enrich_people p WHERE p.list_id = c.list_id

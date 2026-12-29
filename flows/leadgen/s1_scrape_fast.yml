@@ -68,6 +68,16 @@ inputs:
     defaults: 80
     description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
 
+  - id: icp_tool_flow_id
+    type: STRING
+    defaults: check_icp_fit
+    description: Accepted for interface compatibility with conveyor_s1 (unused by s1_scrape_fast).
+
+  - id: async_fallback
+    type: BOOL
+    defaults: true
+    description: When true, queue FALLBACK sites with scrape_status='FALLBACK' for s1b_treg_fallback instead of running Treg synchronously inline.
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   exclude_list_id: 80
@@ -303,6 +313,7 @@ tasks:
     password: "{{ secret('LEADSDB_PASSWORD') }}"
     parameters:
       batch_id: "{{ execution.id }}"
+      async_fallback: "{{ inputs.async_fallback }}"
     sql: |
       INSERT INTO {{ render(vars.target) }} (
         list_id, company_id, domain, company, scrape_status, scrape_error, site_text, pages, page_count,
@@ -310,13 +321,18 @@ tasks:
         scrape_batch_id, scrape_execution_id, scrape_started_at, scrape_finished_at, scrape_seconds, updated_at,
         scrape_method
       )
-      SELECT s.list_id, s.company_id, lower(s.domain), NULLIF(s.company, ''), s.scrape_status, NULLIF(s.scrape_error, ''),
-             NULLIF(s.site_text, ''), CAST(NULLIF(s.pages, '') AS jsonb), s.page_count,
+      SELECT s.list_id, s.company_id, lower(s.domain), NULLIF(s.company, ''),
+             CASE WHEN s.outcome = 'FALLBACK' THEN 'FALLBACK' ELSE s.scrape_status END,
+             CASE WHEN s.outcome = 'FALLBACK' THEN NULLIF(s.reason, '') ELSE NULLIF(s.scrape_error, '') END,
+             CASE WHEN s.outcome = 'FALLBACK' THEN NULL ELSE NULLIF(s.site_text, '') END,
+             CASE WHEN s.outcome = 'FALLBACK' THEN NULL ELSE CAST(NULLIF(s.pages, '') AS jsonb) END,
+             CASE WHEN s.outcome = 'FALLBACK' THEN NULL ELSE s.page_count END,
              0, NULL, NULL, s.site_map_asked, s.site_map_url_count,
              s.batch_id, NULL, s.started_at, s.finished_at, s.seconds, now(),
-             'plain'
+             CASE WHEN s.outcome = 'FALLBACK' THEN 'fallback_queued' ELSE 'plain' END
       FROM {{ vars.stage_table }} s
-      WHERE s.batch_id = :batch_id AND s.outcome IN ('OK', 'DEAD')
+      WHERE s.batch_id = :batch_id
+        AND (s.outcome IN ('OK', 'DEAD') OR (CAST(:async_fallback AS boolean) AND s.outcome = 'FALLBACK'))
       ON CONFLICT (list_id, company_id) DO UPDATE SET
         domain = EXCLUDED.domain,
         company = EXCLUDED.company,
@@ -342,7 +358,7 @@ tasks:
   # (same steps as s1_scrape_companies; scrape_seconds = plain attempt + treg time).
   - id: treg_fallback
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ (outputs.plain_fetch.vars.fallback_count ?? 0) > 0 }}"
+    runIf: "{{ not inputs.async_fallback and (outputs.plain_fetch.vars.fallback_count ?? 0) > 0 }}"
     values: "{{ outputs.plain_fetch.vars.fallback | toJson }}"
     concurrencyLimit: "{{ inputs.concurrency }}"
     transmitFailed: false

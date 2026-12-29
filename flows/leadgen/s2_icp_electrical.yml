@@ -41,6 +41,11 @@ inputs:
     defaults: false
     description: When true, companies whose saved icp_status is ERROR are picked again.
 
+  - id: icp_tool_flow_id
+    type: STRING
+    defaults: check_icp_fit_electrical
+    description: Tool subflow in forestleads.tools used for ICP fit checks.
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   # Results table. Change it here only (the name is put into the SQL text from this flow variable; it is not user input).

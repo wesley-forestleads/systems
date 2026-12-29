@@ -316,10 +316,10 @@ def check_cap_pause() -> None:
 
         INSERT INTO public.enrich_conveyor (
           list_id, enabled, bucket, email_cap_usd, personalize_cap_usd,
-          idle_checks, idle_s1, idle_s2, idle_s3, idle_s4, idle_s5, started_at
+          idle_checks, idle_s1, idle_s1b, idle_s2, idle_s3, idle_s4, idle_s5, started_at
         ) VALUES (
           {lid}, true, '{FIXTURE_BUCKET}', 0.001, 0.001,
-          1, 1, 1, 0, 1, 0, now()
+          1, 1, 1, 1, 0, 1, 0, now()
         );
         """)
 
@@ -541,6 +541,111 @@ def probe_s1_testmode() -> None:
     print(f"S1 PRE-BAKED TEST_MODE PROBE PASSED in {elapsed:.1f}s: {rows}")
 
 
+def check_s1b_decoupled() -> None:
+    lid = setup_fixture()
+    s1b_bucket = "s1b-test"
+    test_domains = [
+        ("gamma-free.wixsite.com", "Gamma Solo Freelancer"),
+        ("alpha-agency.ci-fixture.invalid", "Alpha Dead Host"),
+        ("basecamp.com", "Basecamp Project Management SaaS"),
+        ("example.com", "Example IANA Thin Site"),
+    ]
+    try:
+        for dom, name in test_domains:
+            psql(f"""
+            INSERT INTO public.companies (domain, name) VALUES ('{dom}', '{name}')
+            ON CONFLICT (domain) DO NOTHING;
+            INSERT INTO public.contacts (company_id, first_name, last_name, full_name, title, lead_list)
+            SELECT id, 'Test', 'User', 'Test User', 'Owner', '{FIXTURE_LIST_NAME}_s1b'
+            FROM public.companies WHERE domain = '{dom}';
+            """)
+        psql(f"""
+        INSERT INTO public.list_members (list_id, contact_id, bucket)
+        SELECT {lid}, id, '{s1b_bucket}'
+        FROM public.contacts WHERE lead_list = '{FIXTURE_LIST_NAME}_s1b'
+        ON CONFLICT (list_id, contact_id) DO UPDATE SET bucket = '{s1b_bucket}';
+        """)
+
+        # Part A: Direct s1_scrape_fit run with async_fallback=True must queue example.com as scrape_status='FALLBACK'
+        r_fit = kd.run_flow(
+            "forestleads.leadgen",
+            "s1_scrape_fit",
+            {
+                "list_id": lid,
+                "bucket": s1b_bucket,
+                "batch_size": 4,
+                "concurrency": 4,
+                "jev_concurrency": 4,
+                "icp_tool_flow_id": "check_icp_fit",
+                "async_fallback": True,
+            },
+        )
+        assert r_fit["state"] == "SUCCESS", f"s1_scrape_fit failed: {r_fit}"
+
+        rows = psql_json(
+            f"SELECT domain, scrape_status, scrape_method, icp_status, icp_fit, fit_path, page_count "
+            f"FROM public.enrich_companies WHERE list_id = {lid} ORDER BY domain;"
+        )
+        by_dom = {r["domain"]: r for r in rows}
+        assert by_dom["gamma-free.wixsite.com"]["fit_path"] == "free_builder", by_dom
+        assert by_dom["alpha-agency.ci-fixture.invalid"]["fit_path"] == "dead", by_dom
+        assert by_dom["basecamp.com"]["fit_path"] == "early_stop", f"Expected basecamp.com early_stop on homepage, got {by_dom['basecamp.com']}"
+        assert by_dom["basecamp.com"]["page_count"] == 1, f"Expected page_count=1 on early_stop, got {by_dom['basecamp.com']}"
+        assert by_dom["example.com"]["scrape_status"] == "FALLBACK", f"Expected example.com queued as FALLBACK, got {by_dom['example.com']}"
+        assert by_dom["example.com"]["scrape_method"] == "fallback_queued", by_dom["example.com"]
+
+        # Part B: conveyor_s5.auto_off must NOT switch off while a FALLBACK row is still pending
+        psql(f"""
+        INSERT INTO public.enrich_conveyor (
+          list_id, enabled, bucket, email_cap_usd, personalize_cap_usd,
+          s1_flow_id, icp_tool_flow_id, s1_batch, s1_conc,
+          idle_checks, idle_s1, idle_s1b, idle_s2, idle_s3, idle_s4, idle_s5, started_at
+        ) VALUES (
+          {lid}, true, '{s1b_bucket}', 0.05, 0.05,
+          's1_scrape_fit', 'check_icp_fit', 2, 4,
+          1, 1, 1, 1, 1, 1, 0, now()
+        );
+        """)
+        kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+        kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+        cv_mid = psql_json(f"SELECT enabled, stop_reason FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+        assert cv_mid["enabled"] is True, f"auto_off turned off list while FALLBACK row still pending! {cv_mid}"
+
+        # Part C: s1b_treg_fallback resolves example.com from FALLBACK -> OK or STOPPED (method='treg')
+        r_s1b = kd.run_flow("forestleads.leadgen", "s1b_treg_fallback", {"list_id": lid, "batch_size": 10, "concurrency": 2})
+        assert r_s1b["state"] == "SUCCESS", f"s1b_treg_fallback failed: {r_s1b}"
+        ex_after = psql_json(
+            f"SELECT scrape_status, scrape_method FROM public.enrich_companies WHERE list_id = {lid} AND domain = 'example.com';"
+        )[0]
+        assert ex_after["scrape_status"] in ("OK", "STOPPED"), f"Expected FALLBACK resolved, got {ex_after}"
+        assert ex_after["scrape_method"] == "treg", ex_after
+
+        # Part D: Continuous LoopUntil drain test — reset enrich_companies, set s1_batch=2 for 4 companies,
+        # run ONE conveyor_s1 execution, and assert all 4 companies are processed back-to-back without waiting for cron!
+        psql(f"""
+        DELETE FROM public.enrich_companies WHERE list_id = {lid};
+        UPDATE public.enrich_conveyor
+        SET enabled = true, s1_batch = 2, idle_s1 = 0, stop_reason = NULL
+        WHERE list_id = {lid};
+        """)
+        r_drain = kd.run_flow("forestleads.leadgen", "conveyor_s1", {"nudge_downstream": False})
+        assert r_drain["state"] == "SUCCESS", f"conveyor_s1 drain failed: {r_drain}"
+        drained_cnt = int(psql(f"SELECT count(*) FROM public.enrich_companies WHERE list_id = {lid};").strip())
+        assert drained_cnt == 4, f"Expected LoopUntil in conveyor_s1 to drain all 4 companies across 2 batches of 2, got {drained_cnt}"
+
+        print(f"S1_SCRAPE_FIT + S1B + LOOP_UNTIL DRAIN CHECK PASSED: early_stop={by_dom['basecamp.com']['fit_path']}, s1b={ex_after}, drained={drained_cnt}/4")
+    finally:
+        psql(f"""
+        DELETE FROM public.enrich_conveyor WHERE list_id = {lid};
+        DELETE FROM public.enrich_people WHERE list_id = {lid};
+        DELETE FROM public.enrich_companies WHERE list_id = {lid};
+        DELETE FROM public.list_members WHERE list_id = {lid} AND bucket = '{s1b_bucket}';
+        DELETE FROM public.contacts WHERE lead_list = '{FIXTURE_LIST_NAME}_s1b';
+        DELETE FROM public.companies WHERE domain IN ('basecamp.com', 'example.com')
+          AND NOT EXISTS (SELECT 1 FROM public.contacts ct WHERE ct.company_id = public.companies.id);
+        """)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
@@ -551,6 +656,7 @@ def main() -> int:
     ap.add_argument("--check-cap-pause", action="store_true")
     ap.add_argument("--check-isolation", action="store_true")
     ap.add_argument("--probe-s1-testmode", action="store_true")
+    ap.add_argument("--check-s1b-decoupled", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -574,6 +680,9 @@ def main() -> int:
         ran = True
     if args.probe_s1_testmode:
         probe_s1_testmode()
+        ran = True
+    if args.check_s1b_decoupled:
+        check_s1b_decoupled()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()

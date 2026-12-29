@@ -31,10 +31,22 @@ inputs:
     type: STRING
     defaults: dify-enriched
     description: Only people in this bucket of the list (used when action is on).
+  - id: s1_flow_id
+    type: STRING
+    defaults: s1_scrape_fit
+    description: Stage 1 scrape flow id in forestleads.leadgen (s1_scrape_fit or s1_scrape_fast).
+  - id: icp_tool_flow_id
+    type: STRING
+    defaults: check_icp_fit
+    description: ICP tool subflow in forestleads.tools (e.g. check_icp_fit or check_icp_fit_electrical).
   - id: s2_flow_id
     type: STRING
     defaults: s2_icp_companies
     description: Stage 2 ICP flow id in forestleads.leadgen.
+  - id: s3_flow_id
+    type: STRING
+    defaults: s3_email_people
+    description: Stage 3 email flow id in forestleads.leadgen.
   - id: s4_flow_id
     type: STRING
     defaults: s4_personalize_companies
@@ -59,20 +71,28 @@ tasks:
       email_cap: "{{ inputs.email_cap_usd }}"
       pers_cap: "{{ inputs.personalize_cap_usd }}"
       bucket: "{{ inputs.bucket }}"
+      s1_flow_id: "{{ inputs.s1_flow_id }}"
+      icp_tool_flow_id: "{{ inputs.icp_tool_flow_id }}"
       s2_flow_id: "{{ inputs.s2_flow_id }}"
+      s3_flow_id: "{{ inputs.s3_flow_id }}"
       s4_flow_id: "{{ inputs.s4_flow_id }}"
       exclude_list_id: "{{ inputs.exclude_list_id }}"
     sql: |
-      INSERT INTO public.enrich_conveyor (list_id, enabled, bucket, email_cap_usd, personalize_cap_usd, s2_flow_id, s4_flow_id, exclude_list_id, started_at)
-      SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric), :s2_flow_id, :s4_flow_id, NULLIF(CAST(:exclude_list_id AS bigint), 0), now()
+      INSERT INTO public.enrich_conveyor (
+        list_id, enabled, bucket, email_cap_usd, personalize_cap_usd,
+        s1_flow_id, icp_tool_flow_id, s2_flow_id, s3_flow_id, s4_flow_id, exclude_list_id, started_at
+      )
+      SELECT l.id, true, :bucket, CAST(:email_cap AS numeric), CAST(:pers_cap AS numeric),
+             :s1_flow_id, :icp_tool_flow_id, :s2_flow_id, :s3_flow_id, :s4_flow_id, NULLIF(CAST(:exclude_list_id AS bigint), 0), now()
       FROM public.lists l WHERE l.id = CAST(:list_id AS bigint)
       ON CONFLICT (list_id) DO UPDATE SET
         enabled = true, bucket = EXCLUDED.bucket,
         email_cap_usd = EXCLUDED.email_cap_usd, personalize_cap_usd = EXCLUDED.personalize_cap_usd,
-        s2_flow_id = EXCLUDED.s2_flow_id, s4_flow_id = EXCLUDED.s4_flow_id,
+        s1_flow_id = EXCLUDED.s1_flow_id, icp_tool_flow_id = EXCLUDED.icp_tool_flow_id,
+        s2_flow_id = EXCLUDED.s2_flow_id, s3_flow_id = EXCLUDED.s3_flow_id, s4_flow_id = EXCLUDED.s4_flow_id,
         exclude_list_id = EXCLUDED.exclude_list_id,
         started_at = now(), stopped_at = NULL, stop_reason = NULL,
-        idle_s1 = 0, idle_s2 = 0, idle_s3 = 0, idle_s4 = 0, idle_s5 = 0, updated_at = now()
+        idle_s1 = 0, idle_s1b = 0, idle_s2 = 0, idle_s3 = 0, idle_s4 = 0, idle_s5 = 0, updated_at = now()
 
   - id: switch_off
     type: io.kestra.plugin.jdbc.postgresql.Query
@@ -107,3 +127,12 @@ tasks:
   - id: log_result
     type: io.kestra.plugin.core.log.Log
     message: "Conveyor list {{ inputs.list_id }}: enabled {{ outputs.result.row.enabled }}, bucket {{ outputs.result.row.bucket }}, email cap {{ outputs.result.row.email_cap_usd }}, personalize cap {{ outputs.result.row.personalize_cap_usd }}, stop_reason {{ outputs.result.row.stop_reason ?? 'none' }}."
+
+  - id: nudge_s1_on_start
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: forestleads.leadgen
+    flowId: conveyor_s1
+    runIf: "{{ inputs.action == 'on' }}"
+    wait: false
+    transmitFailed: false
+    allowFailure: true

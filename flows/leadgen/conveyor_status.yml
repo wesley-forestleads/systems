@@ -70,10 +70,11 @@ tasks:
         'stop_reason', (SELECT stop_reason FROM cv),
         'started_at', (SELECT started_at FROM cv),
         'stopped_at', (SELECT stopped_at FROM cv),
-        'idle_ticks', (SELECT json_build_object('s1', idle_s1, 's2', idle_s2, 's3', idle_s3, 's4', idle_s4, 's5', idle_s5, 'needed', idle_checks) FROM cv),
+        'idle_ticks', (SELECT json_build_object('s1', idle_s1, 's1b', idle_s1b, 's2', idle_s2, 's3', idle_s3, 's4', idle_s4, 's5', idle_s5, 'needed', idle_checks) FROM cv),
         's1_scrape', json_build_object(
           'total', (SELECT count(*) FROM wc),
           'pending', (SELECT count(*) FROM wc) - (SELECT count(*) FROM ec WHERE scrape_status IS NOT NULL),
+          'fallback_queued', (SELECT count(*) FROM ec WHERE scrape_status = 'FALLBACK'),
           'ok', (SELECT count(*) FROM ec WHERE scrape_status = 'OK'),
           'stopped', (SELECT count(*) FROM ec WHERE scrape_status = 'STOPPED'),
           'error', (SELECT count(*) FROM ec WHERE scrape_status = 'ERROR'),

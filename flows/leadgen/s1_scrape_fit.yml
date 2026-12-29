@@ -84,6 +84,16 @@ inputs:
     defaults: 80
     description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
 
+  - id: icp_tool_flow_id
+    type: STRING
+    defaults: check_icp_fit
+    description: Tool subflow in forestleads.tools used for homepage and full-text ICP evaluation (e.g. check_icp_fit or check_icp_fit_electrical).
+
+  - id: async_fallback
+    type: BOOL
+    defaults: true
+    description: When true, queue FALLBACK sites with scrape_status='FALLBACK' for s1b_treg_fallback instead of running Treg synchronously inline.
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   exclude_list_id: 80
@@ -285,7 +295,7 @@ tasks:
       - id: home_run_check
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.tools
-        flowId: check_icp_fit
+        flowId: "{{ inputs.icp_tool_flow_id }}"
         wait: true
         transmitFailed: false
         allowFailure: true
@@ -484,7 +494,7 @@ tasks:
   # No early stop on this path.
   - id: pick_fallback
     type: io.kestra.plugin.jdbc.postgresql.Query
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ outputs.pick_companies.size > 0 and not inputs.async_fallback }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -502,7 +512,7 @@ tasks:
 
   - id: treg_fallback
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ (outputs.pick_fallback.size ?? 0) > 0 }}"
+    runIf: "{{ not inputs.async_fallback and (outputs.pick_fallback.size ?? 0) > 0 }}"
     values: "{{ outputs.pick_fallback.rows | toJson }}"
     concurrencyLimit: "{{ inputs.concurrency }}"
     transmitFailed: false
@@ -800,6 +810,59 @@ tasks:
         icp_home_fit = EXCLUDED.icp_home_fit, icp_home_confidence = EXCLUDED.icp_home_confidence,
         icp_home_cost_usd = EXCLUDED.icp_home_cost_usd, updated_at = now()
 
+  # Step 7c. When async_fallback is true, queue FALLBACK rows with scrape_status = 'FALLBACK' so s1b_treg_fallback
+  # processes them asynchronously without blocking plain-HTTP batches.
+  - id: save_fallback_queued
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ outputs.pick_companies.size > 0 and inputs.async_fallback }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+    sql: |
+      INSERT INTO {{ render(vars.target) }} (
+        list_id, company_id, domain, company, scrape_status, scrape_error, site_text, pages, page_count,
+        scrape_cost_usd, jev_asked, jev_picks, site_map_asked, site_map_url_count,
+        scrape_batch_id, scrape_execution_id, scrape_started_at, scrape_finished_at, scrape_seconds, updated_at,
+        scrape_method,
+        icp_status, icp_fit, icp_confidence, icp_gate, icp_reason, icp_primary_service, icp_answers, icp_cost_usd,
+        icp_error, icp_batch_id, icp_started_at, icp_finished_at,
+        fit_path, icp_home_fit, icp_home_confidence, icp_home_cost_usd
+      )
+      SELECT s.list_id, s.company_id, lower(s.domain), NULLIF(s.company, ''),
+             'FALLBACK',
+             COALESCE(NULLIF(f.reason, ''), NULLIF(s.reason, '')),
+             NULL, NULL, NULL,
+             0, NULL, NULL, COALESCE(f.site_map_asked, false), COALESCE(f.site_map_url_count, 0),
+             s.batch_id, NULL, s.started_at, COALESCE(f.finished_at, s.finished_at), COALESCE(f.seconds, s.home_seconds, 0), now(),
+             'fallback_queued',
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+             NULL,
+             CASE WHEN s.h_status = 'OK' THEN s.h_fit ELSE NULL END,
+             CASE WHEN s.h_status = 'OK' THEN s.h_confidence ELSE NULL END,
+             s.h_cost
+      FROM {{ vars.stage_table }} s
+      LEFT JOIN {{ vars.stage_full_table }} f
+        ON f.batch_id = s.batch_id AND f.company_id = s.company_id AND f.method = 'plain'
+      WHERE s.batch_id = :batch_id AND (s.outcome = 'FALLBACK' OR f.outcome = 'FALLBACK')
+      ON CONFLICT (list_id, company_id) DO UPDATE SET
+        domain = EXCLUDED.domain, company = EXCLUDED.company,
+        scrape_status = EXCLUDED.scrape_status, scrape_error = EXCLUDED.scrape_error,
+        site_text = EXCLUDED.site_text, pages = EXCLUDED.pages, page_count = EXCLUDED.page_count,
+        scrape_cost_usd = EXCLUDED.scrape_cost_usd, jev_asked = EXCLUDED.jev_asked, jev_picks = EXCLUDED.jev_picks,
+        site_map_asked = EXCLUDED.site_map_asked, site_map_url_count = EXCLUDED.site_map_url_count,
+        scrape_batch_id = EXCLUDED.scrape_batch_id, scrape_execution_id = EXCLUDED.scrape_execution_id,
+        scrape_started_at = EXCLUDED.scrape_started_at, scrape_finished_at = EXCLUDED.scrape_finished_at,
+        scrape_seconds = EXCLUDED.scrape_seconds, scrape_method = EXCLUDED.scrape_method,
+        icp_status = EXCLUDED.icp_status, icp_fit = EXCLUDED.icp_fit, icp_confidence = EXCLUDED.icp_confidence,
+        icp_gate = EXCLUDED.icp_gate, icp_reason = EXCLUDED.icp_reason, icp_primary_service = EXCLUDED.icp_primary_service,
+        icp_answers = EXCLUDED.icp_answers, icp_cost_usd = EXCLUDED.icp_cost_usd, icp_error = EXCLUDED.icp_error,
+        icp_batch_id = EXCLUDED.icp_batch_id, icp_started_at = EXCLUDED.icp_started_at,
+        icp_finished_at = EXCLUDED.icp_finished_at, fit_path = EXCLUDED.fit_path,
+        icp_home_fit = EXCLUDED.icp_home_fit, icp_home_confidence = EXCLUDED.icp_home_confidence,
+        icp_home_cost_usd = EXCLUDED.icp_home_cost_usd, updated_at = now()
+
   # Step 8. Full-text fit check for every row of this batch that was scraped OK and has no ICP result yet
   # (same as s2_icp_companies, limited to this batch).
   - id: pick_full_checks
@@ -854,7 +917,7 @@ tasks:
       - id: full_run_check
         type: io.kestra.plugin.core.flow.Subflow
         namespace: forestleads.tools
-        flowId: check_icp_fit
+        flowId: "{{ inputs.icp_tool_flow_id }}"
         wait: true
         transmitFailed: false
         allowFailure: true

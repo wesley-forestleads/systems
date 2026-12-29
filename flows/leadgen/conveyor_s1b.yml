@@ -1,0 +1,138 @@
+id: conveyor_s1b
+namespace: forestleads.leadgen
+
+description: |
+  Conveyor stage s1b (asynchronous Treg fallback for sites queued with scrape_status = 'FALLBACK').
+  Drains waiting FALLBACK batches back-to-back via LoopUntil and nudges conveyor_s2 immediately when sites
+  resolve to scrape_status = 'OK'.
+
+concurrency:
+  behavior: CANCEL
+  limit: 1
+
+labels:
+  stage: s1b
+  pipeline: conveyor
+
+inputs:
+  - id: nudge_downstream
+    type: BOOL
+    defaults: true
+    description: Wake up conveyor_s2 asynchronously as soon as a batch completes.
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+
+triggers:
+  - id: every_2_minutes_odd
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "1-59/2 * * * *"
+    recoverMissedSchedules: NONE
+
+tasks:
+  - id: drain_loop
+    type: io.kestra.plugin.core.flow.LoopUntil
+    failOnMaxReached: false
+    checkFrequency:
+      interval: PT0.5S
+      maxIterations: 25
+    condition: "{{ (outputs.active_check.row.working ?? 0) == 0 }}"
+    tasks:
+      - id: lists
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH
+        sql: |
+          SELECT list_id, COALESCE(s1b_batch, 40) AS s1b_batch, COALESCE(s1b_conc, 12) AS s1b_conc
+          FROM public.enrich_conveyor
+          WHERE enabled
+          ORDER BY list_id
+
+      - id: per_list
+        type: io.kestra.plugin.core.flow.Loop
+        runIf: "{{ (outputs.lists.size ?? 0) > 0 }}"
+        values: "{{ outputs.lists.rows | toJson }}"
+        concurrencyLimit: 1
+        transmitFailed: false
+        tasks:
+          - id: requeue
+            type: io.kestra.plugin.jdbc.postgresql.Query
+            url: "{{ vars.jdbc_url }}"
+            username: "{{ secret('LEADSDB_USER') }}"
+            password: "{{ secret('LEADSDB_PASSWORD') }}"
+            fetchType: FETCH_ONE
+            parameters:
+              list_id: "{{ fromJson(item.value).list_id }}"
+            sql: |
+              WITH u AS (
+                UPDATE public.enrich_companies
+                SET scrape_status = 'FALLBACK', scrape_retries = scrape_retries + 1, updated_at = now()
+                WHERE list_id = CAST(:list_id AS bigint)
+                  AND scrape_status = 'ERROR' AND scrape_retries = 0
+                  AND COALESCE(scrape_method, '') IN ('treg', 'fallback_queued')
+                  AND COALESCE(scrape_finished_at, updated_at) < now() - interval '10 minutes'
+                RETURNING 1)
+              SELECT count(*) AS requeued FROM u
+
+          - id: size
+            type: io.kestra.plugin.jdbc.postgresql.Query
+            url: "{{ vars.jdbc_url }}"
+            username: "{{ secret('LEADSDB_USER') }}"
+            password: "{{ secret('LEADSDB_PASSWORD') }}"
+            fetchType: FETCH_ONE
+            parameters:
+              list_id: "{{ fromJson(item.value).list_id }}"
+              batch: "{{ fromJson(item.value).s1b_batch }}"
+            sql: |
+              SELECT count(*) AS allowed FROM (
+                SELECT company_id FROM public.enrich_companies
+                WHERE list_id = CAST(:list_id AS bigint) AND scrape_status = 'FALLBACK'
+                LIMIT CAST(:batch AS integer)
+              ) z
+
+          - id: run_stage
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: forestleads.leadgen
+            flowId: s1b_treg_fallback
+            runIf: "{{ (outputs.size.row.allowed ?? 0) > 0 }}"
+            wait: true
+            transmitFailed: false
+            allowFailure: true
+            inputs:
+              list_id: "{{ fromJson(item.value).list_id }}"
+              batch_size: "{{ outputs.size.row.allowed }}"
+              concurrency: "{{ fromJson(item.value).s1b_conc }}"
+
+          - id: note_idle
+            type: io.kestra.plugin.jdbc.postgresql.Query
+            url: "{{ vars.jdbc_url }}"
+            username: "{{ secret('LEADSDB_USER') }}"
+            password: "{{ secret('LEADSDB_PASSWORD') }}"
+            parameters:
+              list_id: "{{ fromJson(item.value).list_id }}"
+              allowed: "{{ outputs.size.row.allowed }}"
+            sql: |
+              UPDATE public.enrich_conveyor SET
+                idle_s1b = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s1b + 1 ELSE 0 END,
+                updated_at = now()
+              WHERE list_id = CAST(:list_id AS bigint)
+
+          - id: nudge_s2
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: forestleads.leadgen
+            flowId: conveyor_s2
+            runIf: "{{ inputs.nudge_downstream and (outputs.size.row.allowed ?? 0) > 0 }}"
+            wait: false
+            transmitFailed: false
+            allowFailure: true
+
+      - id: active_check
+        type: io.kestra.plugin.jdbc.postgresql.Query
+        url: "{{ vars.jdbc_url }}"
+        username: "{{ secret('LEADSDB_USER') }}"
+        password: "{{ secret('LEADSDB_PASSWORD') }}"
+        fetchType: FETCH_ONE
+        sql: |
+          SELECT count(*) AS working FROM public.enrich_conveyor WHERE enabled AND idle_s1b = 0
