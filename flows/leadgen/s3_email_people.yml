@@ -62,6 +62,11 @@ inputs:
     defaults: false
     description: When true, pick and count only. Calls no email provider and writes nothing; outputs would_process, with_apollo_email, without_apollo_email and estimated_cost_usd.
 
+  - id: exclude_list_id
+    type: INT
+    defaults: 80
+    description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
+
 variables:
   # Reached over the Docker network homelab_leadsdb-internal once the kestra container is attached to it (see README).
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
@@ -89,7 +94,7 @@ tasks:
     parameters:
       list_id: "{{ inputs.list_id }}"
       bucket: "{{ inputs.bucket }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
       dry_run: "{{ inputs.dry_run }}"
     sql: |
       WITH m AS (
@@ -107,8 +112,8 @@ tasks:
         LEFT JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
         LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
         WHERE lm.list_id = CAST(:list_id AS bigint)
-          AND NOT EXISTS (SELECT 1 FROM public.list_members x
-                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
       ),
       r1 AS (   -- same human: same company, first and last name. The keeper must be a person who is, or will be, enriched.
         SELECT contact_id,
@@ -163,7 +168,7 @@ tasks:
       bucket: "{{ inputs.bucket }}"
       batch_size: "{{ inputs.batch_size }}"
       retry_errors: "{{ inputs.retry_errors }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
     sql: |
       SELECT
         ct.id AS contact_id,
@@ -195,10 +200,10 @@ tasks:
         AND lm.bucket = :bucket
         AND ec.icp_status = 'OK'
         AND ec.icp_fit = true
-        AND NOT EXISTS (
+        AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (
           SELECT 1 FROM public.list_members x
           WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
-        )
+        ))
         AND (
           ep.contact_id IS NULL
           OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
@@ -221,7 +226,7 @@ tasks:
       bucket: "{{ inputs.bucket }}"
       batch_size: "{{ inputs.batch_size }}"
       retry_errors: "{{ inputs.retry_errors }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
       bouncer: "{{ vars.bouncer_usd_per_call }}"
       trykitt: "{{ vars.trykitt_usd_per_find }}"
       rate: "{{ vars.assumed_find_rate }}"
@@ -250,10 +255,10 @@ tasks:
           AND lm.bucket = :bucket
           AND ec.icp_status = 'OK'
           AND ec.icp_fit = true
-          AND NOT EXISTS (
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (
             SELECT 1 FROM public.list_members x
             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
-          )
+          ))
           AND (
             ep.contact_id IS NULL
             OR (CAST(:retry_errors AS boolean) AND ep.email_status = 'ERROR')
@@ -506,7 +511,7 @@ tasks:
       list_id: "{{ inputs.list_id }}"
       bucket: "{{ inputs.bucket }}"
       batch_id: "{{ execution.id }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
     sql: |
       SELECT
         (SELECT count(*) FROM {{ vars.results_table }}
@@ -525,8 +530,8 @@ tasks:
             AND lm.bucket = :bucket
             AND ec.icp_status = 'OK'
             AND ec.icp_fit = true
-            AND NOT EXISTS (SELECT 1 FROM public.list_members x
-                             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+            AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
             AND NOT EXISTS (SELECT 1 FROM {{ vars.results_table }} e
                              WHERE e.list_id = lm.list_id AND e.contact_id = ct.id)
         ) AS remaining

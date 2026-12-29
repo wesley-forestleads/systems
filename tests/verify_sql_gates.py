@@ -23,7 +23,7 @@ FIXTURE_BUCKET = "ci-test"
 
 
 def psql(sql: str, db: str = "leads", user: str = "leads", container: str = "homelab-leadsdb-postgres-1") -> str:
-    cmd = ["ssh", "lip5i", f"docker exec -i {container} psql -v ON_ERROR_STOP=1 -U {user} -d {db} -At -F '|'"]
+    cmd = ["ssh", "lip5i", f"docker exec -i {container} psql -q -v ON_ERROR_STOP=1 -U {user} -d {db} -At -F '|'"]
     p = subprocess.run(cmd, input=sql.replace("\r\n", "\n").encode("utf-8"), capture_output=True)
     out = p.stdout.decode("utf-8", errors="replace").strip()
     err = p.stderr.decode("utf-8", errors="replace").strip()
@@ -371,6 +371,143 @@ def check_cap_pause() -> None:
         """)
 
 
+def extract_yaml_task_sql(rel_yaml_path: str, task_id: str) -> str:
+    txt = (REPO_ROOT / rel_yaml_path).read_text(encoding="utf-8").replace("\r\n", "\n")
+    marker = f"- id: {task_id}\n"
+    idx = txt.find(marker)
+    assert idx >= 0, f"Task {task_id} not found in {rel_yaml_path}"
+    after = txt[idx + len(marker):]
+    sql_idx = after.find("sql: |\n")
+    assert sql_idx >= 0, f"sql: | not found in {task_id}"
+    after_sql = after[sql_idx + len("sql: |\n"):]
+    lines = after_sql.split("\n")
+    indent = None
+    out = []
+    for ln in lines:
+        if not ln.strip():
+            out.append("")
+            continue
+        cur_indent = len(ln) - len(ln.lstrip(" "))
+        if indent is None:
+            indent = cur_indent
+        if cur_indent < indent:
+            break
+        out.append(ln[indent:])
+    return "\n".join(out).strip()
+
+
+def check_isolation() -> None:
+    lid = setup_fixture()
+    try:
+        # 1. Seed Jane Doe at ci-isolated-test.example as READY on list_id=96 (account_id=1)
+        psql(f"""
+        INSERT INTO public.enrich_companies (
+          list_id, company_id, domain, company, scrape_status, icp_status, icp_fit,
+          pers_status, personalization, variable_1, target_icp
+        )
+        SELECT {lid}, id, domain, name, 'OK', 'OK', true,
+               'OK', 'Saw your recent growth.', 'consulting services', 'mid-market firms'
+        FROM public.companies WHERE domain = 'ci-isolated-test.example';
+
+        INSERT INTO public.enrich_people (
+          list_id, contact_id, company_id, email_status, final_email, email_source, final_status
+        )
+        SELECT {lid}, ct.id, ct.company_id, 'OK', 'jane@ci-isolated-test.example', 'apollo', 'READY'
+        FROM public.contacts ct
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'ci-isolated-test.example';
+
+        DELETE FROM public.suppression WHERE domain = 'ci-isolated-test.example';
+        INSERT INTO public.suppression (account_id, domain, reason)
+        VALUES (4, 'ci-isolated-test.example', 'ci_test_acct4');
+        """)
+
+        r_acct4 = kd.run_flow(
+            "forestleads.leadgen",
+            "s6_push_instantly",
+            {"list_id": lid, "campaign_id": "00000000-0000-0000-0000-000000000000", "dry_run": True},
+        )
+        assert r_acct4["state"] == "SUCCESS", r_acct4
+        has_sample_acct4 = any((l.get("message") or "").startswith("SAMPLE_LEADS ") for l in r_acct4["logs"])
+        assert has_sample_acct4, "Account 4 suppression leaked and blocked Account 1's lead in s6_push_instantly!"
+
+        # Same-account (account_id=1) suppression MUST block
+        psql("UPDATE public.suppression SET account_id = 1 WHERE domain = 'ci-isolated-test.example';")
+        r_acct1 = kd.run_flow(
+            "forestleads.leadgen",
+            "s6_push_instantly",
+            {"list_id": lid, "campaign_id": "00000000-0000-0000-0000-000000000000", "dry_run": True},
+        )
+        has_sample_acct1 = any((l.get("message") or "").startswith("SAMPLE_LEADS ") for l in r_acct1["logs"])
+        assert not has_sample_acct1, "Same-account suppression failed to block Account 1 lead!"
+
+        # Global (account_id IS NULL) suppression MUST block
+        psql("UPDATE public.suppression SET account_id = NULL WHERE domain = 'ci-isolated-test.example';")
+        r_global = kd.run_flow(
+            "forestleads.leadgen",
+            "s6_push_instantly",
+            {"list_id": lid, "campaign_id": "00000000-0000-0000-0000-000000000000", "dry_run": True},
+        )
+        has_sample_global = any((l.get("message") or "").startswith("SAMPLE_LEADS ") for l in r_global["logs"])
+        assert not has_sample_global, "Global (NULL account_id) suppression failed to block lead!"
+
+        # 2. Same-human duplicate contact vs real colleague collision in find_verify_email.check_found_email
+        ids_raw = psql(f"""
+        DELETE FROM public.contact_emails WHERE email = 'jane@ci-isolated-test.example';
+        INSERT INTO public.contact_emails (contact_id, email, is_primary, kind)
+        SELECT ct.id, 'jane@ci-isolated-test.example', true, 'work'
+        FROM public.contacts ct
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'ci-isolated-test.example' AND ct.first_name = 'Jane'
+        RETURNING contact_id;
+        """).strip()
+        jane1_id = int(ids_raw.splitlines()[0])
+
+        jane2_id = int(psql(f"""
+        INSERT INTO public.contacts (company_id, first_name, last_name, full_name, title, lead_list)
+        SELECT id, 'Jane', 'Doe', 'Jane Doe', 'Partner', '{FIXTURE_LIST_NAME}'
+        FROM public.companies WHERE domain = 'ci-isolated-test.example'
+        RETURNING id;
+        """).strip())
+
+        bob_id = int(psql(f"""
+        INSERT INTO public.contacts (company_id, first_name, last_name, full_name, title, lead_list)
+        SELECT id, 'Bob', 'Smith', 'Bob Smith', 'VP Sales', '{FIXTURE_LIST_NAME}'
+        FROM public.companies WHERE domain = 'ci-isolated-test.example'
+        RETURNING id;
+        """).strip())
+
+        guard_sql_tpl = extract_yaml_task_sql("flows/tools/find_verify_email.yml", "check_found_email")
+
+        def eval_guard(cid: int) -> str:
+            q = (
+                guard_sql_tpl
+                .replace(":email", "'jane@ci-isolated-test.example'")
+                .replace(":contact_id", f"'{cid}'")
+                .replace(":list_id", f"'{lid}'")
+            )
+            return psql(q).strip()
+
+        jane2_taken = eval_guard(jane2_id)
+        bob_taken = eval_guard(bob_id)
+        assert jane2_taken == "", f"Same-human duplicate Jane Doe #{jane2_id} (holder #{jane1_id}) falsely blocked: taken_by={jane2_taken!r}"
+        assert bob_taken == "contact_emails", f"Different colleague Bob Smith #{bob_id} should be blocked by contact_emails, got {bob_taken!r}"
+
+        # 3. Verify enrich_conveyor.exclude_list_id column exists
+        col_chk = psql(
+            "SELECT column_default FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name='enrich_conveyor' AND column_name='exclude_list_id';"
+        ).strip()
+        assert "80" in col_chk, f"Expected enrich_conveyor.exclude_list_id default 80, got {col_chk!r}"
+
+        print(f"ISOLATION CHECK PASSED: acct4_suppression_isolated=True, jane2_taken={jane2_taken!r}, bob_taken={bob_taken!r}, exclude_list_id_default={col_chk}")
+    finally:
+        psql("""
+        DELETE FROM public.suppression WHERE domain = 'ci-isolated-test.example';
+        DELETE FROM public.contact_emails WHERE email = 'jane@ci-isolated-test.example';
+        """)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
@@ -379,6 +516,7 @@ def main() -> int:
     ap.add_argument("--check-target-icp", action="store_true")
     ap.add_argument("--probe-personalize", action="store_true")
     ap.add_argument("--check-cap-pause", action="store_true")
+    ap.add_argument("--check-isolation", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -396,6 +534,9 @@ def main() -> int:
         ran = True
     if args.check_cap_pause:
         check_cap_pause()
+        ran = True
+    if args.check_isolation:
+        check_isolation()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()

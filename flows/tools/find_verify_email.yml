@@ -223,15 +223,46 @@ tasks:
     parameters:
       email: "{{ outputs.read_found_email.outputs.email }}"
       contact_id: "{{ inputs.contact_id | trim }}"
+      list_id: "{{ inputs.list_id | trim }}"
     sql: |
+      WITH me AS (
+        SELECT ct.id, ct.company_id,
+               lower(regexp_replace(btrim(COALESCE(ct.first_name, '')), '[^[:alpha:]]', '', 'g')) AS fn,
+               lower(regexp_replace(btrim(COALESCE(ct.last_name, '')), '[^[:alpha:]]', '', 'g')) AS ln,
+               (SELECT l.account_id FROM public.lists l WHERE l.id = CAST(NULLIF(:list_id, '') AS bigint)) AS account_id
+        FROM public.contacts ct
+        WHERE ct.id = CAST(NULLIF(:contact_id, '') AS bigint)
+      )
       SELECT CASE
-        WHEN EXISTS (SELECT 1 FROM public.contact_emails ce
-                     WHERE ce.email = lower(btrim(:email))
-                       AND ce.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)) THEN 'contact_emails'
-        WHEN EXISTS (SELECT 1 FROM public.enrich_people ep
-                     WHERE lower(btrim(ep.final_email)) = lower(btrim(:email))
-                       AND ep.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)
-                       AND (ep.email_status = 'OK' OR ep.final_status = 'READY')) THEN 'enrich_people'
+        WHEN EXISTS (
+          SELECT 1 FROM public.contact_emails ce
+          LEFT JOIN public.contacts hct ON hct.id = ce.contact_id
+          LEFT JOIN me ON true
+          WHERE ce.email = lower(btrim(:email))
+            AND ce.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)
+            AND NOT (
+              me.company_id IS NOT NULL AND hct.company_id = me.company_id
+              AND me.fn <> '' AND me.ln <> ''
+              AND lower(regexp_replace(btrim(COALESCE(hct.first_name, '')), '[^[:alpha:]]', '', 'g')) = me.fn
+              AND lower(regexp_replace(btrim(COALESCE(hct.last_name, '')), '[^[:alpha:]]', '', 'g')) = me.ln
+            )
+        ) THEN 'contact_emails'
+        WHEN EXISTS (
+          SELECT 1 FROM public.enrich_people ep
+          JOIN public.lists lep ON lep.id = ep.list_id
+          LEFT JOIN public.contacts hct ON hct.id = ep.contact_id
+          LEFT JOIN me ON true
+          WHERE lower(btrim(ep.final_email)) = lower(btrim(:email))
+            AND ep.contact_id IS DISTINCT FROM CAST(NULLIF(:contact_id, '') AS bigint)
+            AND (ep.email_status = 'OK' OR ep.final_status = 'READY')
+            AND (me.account_id IS NULL OR lep.account_id = me.account_id)
+            AND NOT (
+              me.company_id IS NOT NULL AND hct.company_id = me.company_id
+              AND me.fn <> '' AND me.ln <> ''
+              AND lower(regexp_replace(btrim(COALESCE(hct.first_name, '')), '[^[:alpha:]]', '', 'g')) = me.fn
+              AND lower(regexp_replace(btrim(COALESCE(hct.last_name, '')), '[^[:alpha:]]', '', 'g')) = me.ln
+            )
+        ) THEN 'enrich_people'
         ELSE ''
       END AS taken_by
 

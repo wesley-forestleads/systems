@@ -43,6 +43,11 @@ inputs:
     defaults: false
     description: When true, require enrich_companies.target_icp to be non-empty before marking READY (false keeps legacy lists with NULL target_icp compatible).
 
+  - id: exclude_list_id
+    type: INT
+    defaults: 80
+    description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   exclude_list_id: 80
@@ -59,7 +64,7 @@ tasks:
     parameters:
       list_id: "{{ inputs.list_id }}"
       bucket: "{{ inputs.bucket }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
       require_target_icp: "{{ inputs.require_target_icp }}"
     sql: |
       WITH base AS (
@@ -68,10 +73,10 @@ tasks:
         JOIN public.contacts ct ON ct.id = lm.contact_id
         WHERE lm.list_id = CAST(:list_id AS bigint)
           AND lm.bucket = :bucket
-          AND NOT EXISTS (
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (
             SELECT 1 FROM public.list_members x
             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
-          )
+          ))
         ORDER BY lm.contact_id
       ),
       calc0 AS (
@@ -149,17 +154,17 @@ tasks:
     parameters:
       list_id: "{{ inputs.list_id }}"
       bucket: "{{ inputs.bucket }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
     sql: |
       WITH base AS (
         SELECT DISTINCT ON (lm.contact_id) lm.contact_id
         FROM public.list_members lm
         WHERE lm.list_id = CAST(:list_id AS bigint)
           AND lm.bucket = :bucket
-          AND NOT EXISTS (
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (
             SELECT 1 FROM public.list_members x
             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
-          )
+          ))
         ORDER BY lm.contact_id
       ),
       j AS (

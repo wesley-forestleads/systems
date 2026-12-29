@@ -37,7 +37,8 @@ tasks:
     fetchType: FETCH
     sql: |
       SELECT list_id, bucket, s1_batch, s2_batch, s3_batch, s4_batch, s1_conc, s2_conc, s3_conc, s4_conc,
-             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd
+             CAST(email_cap_usd AS text) AS email_cap_usd, CAST(personalize_cap_usd AS text) AS personalize_cap_usd,
+             COALESCE(exclude_list_id, 0) AS exclude_list_id
       FROM public.enrich_conveyor
       WHERE enabled
       ORDER BY list_id
@@ -74,7 +75,7 @@ tasks:
           list_id: "{{ fromJson(item.value).list_id }}"
           bucket: "{{ fromJson(item.value).bucket }}"
           batch: "{{ fromJson(item.value).s1_batch }}"
-          exclude_list_id: "{{ vars.exclude_list_id }}"
+          exclude_list_id: "{{ fromJson(item.value).exclude_list_id }}"
         sql: |
           SELECT count(*) AS allowed, false AS cap_hit, CAST(NULL AS numeric) AS remaining FROM (
             SELECT b.company_id
@@ -86,8 +87,8 @@ tasks:
               WHERE lm.list_id = CAST(:list_id AS bigint)
                 AND lm.bucket = :bucket
                 AND co.domain IS NOT NULL AND btrim(co.domain) <> ''
-                AND NOT EXISTS (SELECT 1 FROM public.list_members x
-                                WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+                AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                                WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
               GROUP BY co.id
             ) b
             LEFT JOIN public.enrich_companies e ON e.list_id = CAST(:list_id AS bigint) AND e.company_id = b.company_id
@@ -108,6 +109,7 @@ tasks:
           bucket: "{{ fromJson(item.value).bucket }}"
           batch_size: "{{ outputs.size.row.allowed }}"
           concurrency: "{{ fromJson(item.value).s1_conc }}"
+          exclude_list_id: "{{ fromJson(item.value).exclude_list_id }}"
 
       - id: note_idle
         type: io.kestra.plugin.jdbc.postgresql.Query

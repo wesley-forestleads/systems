@@ -79,6 +79,11 @@ inputs:
     defaults: ""
     description: Optional comma-separated list of domains. When not empty, only companies with these domains are picked (for tests).
 
+  - id: exclude_list_id
+    type: INT
+    defaults: 80
+    description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
+
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
   exclude_list_id: 80
@@ -149,7 +154,7 @@ tasks:
       bucket: "{{ inputs.bucket }}"
       batch_size: "{{ inputs.batch_size }}"
       retry_errors: "{{ inputs.retry_errors }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
       domains: "{{ inputs.domains ?? '' }}"
     sql: |
       WITH base AS (
@@ -163,10 +168,10 @@ tasks:
           AND btrim(co.domain) <> ''
           AND (btrim(:domains) = ''
                OR lower(btrim(co.domain)) = ANY (string_to_array(lower(regexp_replace(:domains, '\s+', '', 'g')), ',')))
-          AND NOT EXISTS (
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (
             SELECT 1 FROM public.list_members x
             WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id
-          )
+          ))
         GROUP BY co.id, co.domain, co.name
       )
       SELECT b.company_id, lower(btrim(b.domain)) AS domain, b.company, b.first_contact_id

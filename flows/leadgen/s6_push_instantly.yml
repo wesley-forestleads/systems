@@ -96,6 +96,7 @@ tasks:
                  btrim(ec.variable_1) AS variable_1,
                  NULLIF(btrim(COALESCE(ct.linkedin_url, '')), '') AS linkedin_url
           FROM {{ vars.people_table }} p
+          JOIN public.lists l ON l.id = p.list_id
           JOIN public.contacts ct ON ct.id = p.contact_id
           JOIN {{ vars.companies_table }} ec ON ec.list_id = p.list_id AND ec.company_id = p.company_id
           JOIN public.companies co ON co.id = p.company_id
@@ -111,8 +112,9 @@ tasks:
                 AND lower(btrim(x.final_email)) = lower(btrim(p.final_email)))
             AND NOT EXISTS (
               SELECT 1 FROM public.suppression s
-              WHERE (s.email IS NOT NULL AND lower(s.email) = lower(btrim(p.final_email)))
-                 OR (s.domain IS NOT NULL AND lower(s.domain) = lower(split_part(btrim(p.final_email), '@', 2))))
+              WHERE (s.account_id IS NULL OR s.account_id = l.account_id)
+                AND ((s.email IS NOT NULL AND lower(s.email) = lower(btrim(p.final_email)))
+                  OR (s.domain IS NOT NULL AND lower(s.domain) = lower(split_part(btrim(p.final_email), '@', 2)))))
           -- One person per email: keep the owner of the address in contact_emails, then the Apollo-sourced row, then the lowest contact_id.
           ORDER BY lower(btrim(p.final_email)),
                    EXISTS (SELECT 1 FROM public.contact_emails oe

@@ -15,6 +15,10 @@ inputs:
   - id: list_id
     type: INT
     description: List to report on.
+  - id: exclude_list_id
+    type: INT
+    defaults: 80
+    description: Fallback exclude list id when the list has no enrich_conveyor row (0 disables exclusion).
 
 variables:
   jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
@@ -29,16 +33,17 @@ tasks:
     fetchType: FETCH_ONE
     parameters:
       list_id: "{{ inputs.list_id }}"
-      exclude_list_id: "{{ vars.exclude_list_id }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
     sql: |
       WITH cv AS (SELECT * FROM public.enrich_conveyor WHERE list_id = CAST(:list_id AS bigint)),
       bk AS (SELECT COALESCE((SELECT bucket FROM cv), 'dify-enriched') AS bucket),
+      ex AS (SELECT CASE WHEN EXISTS (SELECT 1 FROM cv) THEN COALESCE((SELECT exclude_list_id FROM cv), 0) ELSE CAST(:exclude_list_id AS bigint) END AS id),
       wp AS (
         SELECT DISTINCT ON (lm.contact_id) lm.contact_id, ct.company_id
         FROM public.list_members lm JOIN public.contacts ct ON ct.id = lm.contact_id
         WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = (SELECT bucket FROM bk)
-          AND NOT EXISTS (SELECT 1 FROM public.list_members x
-                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id)
+          AND ((SELECT id FROM ex) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = (SELECT id FROM ex) AND x.contact_id = lm.contact_id))
         ORDER BY lm.contact_id
       ),
       wc AS (
