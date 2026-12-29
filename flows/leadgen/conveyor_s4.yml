@@ -119,9 +119,12 @@ tasks:
         sql: |
           UPDATE public.enrich_conveyor SET
             idle_s4 = CASE WHEN CAST(:allowed AS integer) = 0 THEN idle_s4 + 1 ELSE 0 END,
-              stop_reason = CASE WHEN NOT CAST(:cap_hit AS boolean) THEN stop_reason
-                                 WHEN stop_reason IS NULL THEN 'personalize cap reached'
-                                 WHEN stop_reason LIKE '%personalize cap reached%' THEN stop_reason
-                                 ELSE stop_reason || '; personalize cap reached' END,
+            stop_reason = CASE
+              WHEN NOT CAST(:cap_hit AS boolean) THEN
+                NULLIF(btrim(regexp_replace(COALESCE(stop_reason, ''), '(^|\s*;\s*)personalize cap reached', '', 'g'), ' ;'), '')
+              WHEN stop_reason IS NULL OR btrim(stop_reason) = '' THEN 'personalize cap reached'
+              WHEN stop_reason LIKE '%personalize cap reached%' THEN stop_reason
+              ELSE stop_reason || '; personalize cap reached'
+            END,
             updated_at = now()
           WHERE list_id = CAST(:list_id AS bigint)

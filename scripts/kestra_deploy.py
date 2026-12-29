@@ -157,12 +157,12 @@ def run_flow(
         chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
         chunks.append(val_str.encode("utf-8") + b"\r\n")
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(chunks) if inputs else b""
+    body = b"".join(chunks) if inputs else None
     hdrs = dict(auth)
     if inputs:
         hdrs["Content-Type"] = f"multipart/form-data; boundary={boundary}"
     url = f"{host}/api/v1/main/executions/{namespace}/{flow_id}"
-    code, resp = http_request(url, "POST", hdrs, body if inputs else b"")
+    code, resp = http_request(url, "POST", hdrs, body)
     if code not in (200, 201):
         raise RuntimeError(f"Failed triggering {namespace}/{flow_id} (HTTP {code}): {resp.decode('utf-8', 'replace')[:400]}")
     exec_obj = json.loads(resp.decode("utf-8"))

@@ -287,6 +287,90 @@ def probe_personalize() -> None:
     )
 
 
+def check_cap_pause() -> None:
+    lid = setup_fixture()
+    sample_site = (
+        "## https://alpha-agency.ci-fixture.invalid\n\n"
+        "Alpha Digital Agency grew HubSpot's SQL pipeline 240% in 6 months through paid search management for B2B SaaS companies."
+    ).replace("'", "''")
+    try:
+        # Seed 1 scraped ICP-fit company + primary work email on contact_emails so conveyor_s3 sees est=$0.008 > cap=$0.001
+        psql(f"""
+        INSERT INTO public.enrich_companies (list_id, company_id, domain, company, scrape_status, site_text, icp_status, icp_fit)
+        SELECT {lid}, id, domain, name, 'OK', '{sample_site}', 'OK', true
+        FROM public.companies WHERE domain = 'alpha-agency.ci-fixture.invalid';
+
+        DELETE FROM public.contact_emails WHERE email = 'alice@alpha-agency.ci-fixture.invalid';
+        INSERT INTO public.contact_emails (contact_id, email, is_primary, kind)
+        SELECT ct.id, 'alice@alpha-agency.ci-fixture.invalid', true, 'work'
+        FROM public.contacts ct
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'alpha-agency.ci-fixture.invalid';
+
+        -- Mark the other 4 fixture companies STOPPED so only alpha-agency is pending
+        INSERT INTO public.enrich_companies (list_id, company_id, domain, company, scrape_status)
+        SELECT {lid}, co.id, co.domain, co.name, 'STOPPED'
+        FROM public.companies co
+        JOIN public.contacts ct ON ct.company_id = co.id
+        WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain <> 'alpha-agency.ci-fixture.invalid';
+
+        INSERT INTO public.enrich_conveyor (
+          list_id, enabled, bucket, email_cap_usd, personalize_cap_usd,
+          idle_checks, idle_s1, idle_s2, idle_s3, idle_s4, idle_s5, started_at
+        ) VALUES (
+          {lid}, true, '{FIXTURE_BUCKET}', 0.001, 0.001,
+          1, 1, 1, 0, 1, 0, now()
+        );
+        """)
+
+        r3 = kd.run_flow("forestleads.leadgen", "conveyor_s3", {})
+        assert r3["state"] == "SUCCESS", f"conveyor_s3 failed: {r3}"
+        # Tick 1 of s5 finalizes the 4 STOPPED companies; Tick 2 of s5 hits idle_s5 >= idle_checks (1) and tests auto_off!
+        kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+        r5 = kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+        assert r5["state"] == "SUCCESS", f"conveyor_s5 failed: {r5}"
+
+        row = psql_json(f"SELECT enabled, stop_reason, idle_s3, idle_s5 FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+        assert row["enabled"] is True, f"Cap-paused list prematurely auto-disabled! row={row}"
+        assert row["stop_reason"] == "email cap reached", f"Expected stop_reason='email cap reached', got {row}"
+
+        # Check slack_conveyor_watch YAML template no longer matches substring `contains 'done'`
+        watch_yml = (REPO_ROOT / "system-flows" / "slack_conveyor_watch.yml").read_text(encoding="utf-8")
+        assert "contains 'done'" not in watch_yml, "slack_conveyor_watch still uses `contains 'done'` substring check!"
+        assert "r.stop_reason == 'done'" in watch_yml, "slack_conveyor_watch must check `r.stop_reason == 'done'`"
+
+        # Now simulate email stage completed + top up both caps, verify self-heal clears cap stop_reason and resumes S4 -> done
+        psql(f"""
+        INSERT INTO public.enrich_people (list_id, contact_id, company_id, email_status, final_email, email_source, email_cost_usd)
+        SELECT {lid}, ct.id, ct.company_id, 'OK', 'alice@alpha-agency.ci-fixture.invalid', 'apollo', 0.008
+        FROM public.contacts ct
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'alpha-agency.ci-fixture.invalid';
+
+        UPDATE public.enrich_conveyor
+        SET email_cap_usd = 0.05, personalize_cap_usd = 0.05, idle_checks = 1
+        WHERE list_id = {lid};
+        """)
+
+        kd.run_flow("forestleads.leadgen", "conveyor_s3", {})
+        kd.run_flow("forestleads.leadgen", "conveyor_s4", {})
+        # Second s4 tick marks idle_s4 >= 1 after personalizing alpha-agency
+        kd.run_flow("forestleads.leadgen", "conveyor_s4", {})
+        # First s5 tick finalizes Alice to READY (idle_s5=0); second s5 tick sees idle_s5=1 and cleanly switches off with 'done'
+        kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+        kd.run_flow("forestleads.leadgen", "conveyor_s5", {})
+
+        row_after = psql_json(f"SELECT enabled, stop_reason FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+        assert row_after["enabled"] is False, f"Expected list to auto-off cleanly after top-up drain, got {row_after}"
+        assert row_after["stop_reason"] == "done", f"Expected clean stop_reason='done' after top-up self-heal, got {row_after}"
+        print(f"CAP PAUSE & TOP-UP SELF-HEAL CHECK PASSED: paused={row}, finished={row_after}")
+    finally:
+        psql(f"""
+        DELETE FROM public.enrich_conveyor WHERE list_id = {lid};
+        DELETE FROM public.contact_emails WHERE email = 'alice@alpha-agency.ci-fixture.invalid';
+        """)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
@@ -294,6 +378,7 @@ def main() -> int:
     ap.add_argument("--check-hygiene", action="store_true")
     ap.add_argument("--check-target-icp", action="store_true")
     ap.add_argument("--probe-personalize", action="store_true")
+    ap.add_argument("--check-cap-pause", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -308,6 +393,9 @@ def main() -> int:
         ran = True
     if args.probe_personalize:
         probe_personalize()
+        ran = True
+    if args.check_cap_pause:
+        check_cap_pause()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()
