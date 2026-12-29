@@ -41,16 +41,16 @@ inputs:
     description: ICP tool subflow in forestleads.tools (e.g. check_icp_fit or check_icp_fit_electrical).
   - id: s2_flow_id
     type: STRING
-    defaults: s2_icp_companies
-    description: Stage 2 ICP flow id in forestleads.leadgen.
+    defaults: s2_icp_batch
+    description: Stage 2 ICP flow id in forestleads.leadgen (s2_icp_batch or s2_icp_companies for 1-column fallback).
   - id: s3_flow_id
     type: STRING
-    defaults: s3_email_people
-    description: Stage 3 email flow id in forestleads.leadgen.
+    defaults: s3_email_batch
+    description: Stage 3 email flow id in forestleads.leadgen (s3_email_batch or s3_email_people for 1-column fallback).
   - id: s4_flow_id
     type: STRING
-    defaults: s4_personalize_companies
-    description: Stage 4 personalization flow id in forestleads.leadgen.
+    defaults: s4_personalize_batch
+    description: Stage 4 personalization flow id in forestleads.leadgen (s4_personalize_batch or s4_personalize_companies for 1-column fallback).
   - id: exclude_list_id
     type: INT
     defaults: 80

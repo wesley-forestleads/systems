@@ -97,7 +97,17 @@ tasks:
       exclude_list_id: "{{ inputs.exclude_list_id }}"
       dry_run: "{{ inputs.dry_run }}"
     sql: |
-      WITH m AS (
+      WITH need_check AS (
+        SELECT EXISTS (
+          SELECT 1 FROM public.list_members lm
+          JOIN public.contacts ct ON ct.id = lm.contact_id
+          JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+          LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
+          WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = :bucket
+            AND ec.icp_status = 'OK' AND ec.icp_fit = true AND ep.contact_id IS NULL
+        ) AS yes
+      ),
+      m AS (
         SELECT lm.contact_id, ct.company_id, (lm.bucket = :bucket) AS in_bucket,
                lower(regexp_replace(btrim(COALESCE(ct.first_name, '')), '[^[:alpha:]]', '', 'g')) AS fn,
                lower(regexp_replace(btrim(COALESCE(ct.last_name,  '')), '[^[:alpha:]]', '', 'g')) AS ln,
@@ -111,7 +121,8 @@ tasks:
         JOIN public.contacts ct ON ct.id = lm.contact_id
         LEFT JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
         LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
-        WHERE lm.list_id = CAST(:list_id AS bigint)
+        WHERE (SELECT yes FROM need_check)
+          AND lm.list_id = CAST(:list_id AS bigint)
           AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
                           WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
       ),

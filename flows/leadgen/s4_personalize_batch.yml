@@ -1,0 +1,180 @@
+id: s4_personalize_batch
+namespace: forestleads.leadgen
+
+description: |
+  Stage 4 (batch worker): personalizes up to batch_size companies concurrently in a single Python container
+  (scripts/batch_s4_personalize.py on forestleads/scraper:1.0) using CopyOut -> asyncio DeepSeek -> CopyIn.
+  Automatically selects `personalize_one_call_electrical` when the list's enrich_conveyor.icp_tool_flow_id is
+  `check_icp_fit_electrical` (unless explicitly overridden via `profile`), and `personalize_one_call` otherwise.
+  1-column rollback: UPDATE public.enrich_conveyor SET s4_flow_id = 's4_personalize_companies' WHERE list_id = <id>;
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s4
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to personalize.
+
+  - id: batch_size
+    type: INT
+    defaults: 200
+    description: Maximum companies per batch.
+
+  - id: concurrency
+    type: INT
+    defaults: 16
+    description: Concurrent DeepSeek HTTP requests inside the batch worker.
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, also re-pick pers_status = 'ERROR' rows.
+
+  - id: profile
+    type: STRING
+    defaults: auto
+    description: Personalization profile ('auto', 'personalize_one_call', or 'personalize_one_call_electrical').
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  results_table: public.enrich_companies
+  people_table: public.enrich_people
+  stage_table: public.enrich_pers_batch_stage
+
+tasks:
+  - id: resolve_profile
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      profile: "{{ inputs.profile }}"
+    sql: |
+      SELECT CASE
+        WHEN :profile IN ('personalize_one_call', 'personalize_one_call_electrical') THEN :profile
+        WHEN COALESCE((SELECT icp_tool_flow_id FROM public.enrich_conveyor WHERE list_id = CAST(:list_id AS bigint)), '') = 'check_icp_fit_electrical'
+          THEN 'personalize_one_call_electrical'
+        ELSE 'personalize_one_call'
+      END AS effective_profile
+
+  - id: export_companies
+    type: io.kestra.plugin.jdbc.postgresql.CopyOut
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    format: CSV
+    header: true
+    sql: |
+      SELECT e.company_id,
+             lower(btrim(e.domain)) AS domain,
+             COALESCE(NULLIF(btrim(e.company), ''), e.domain) AS company,
+             COALESCE(e.site_text, '') AS site_text
+      FROM {{ vars.results_table }} e
+      WHERE e.list_id = {{ inputs.list_id }}
+        AND e.scrape_status = 'OK'
+        AND e.icp_status = 'OK'
+        AND e.icp_fit = true
+        AND (e.pers_status IS NULL OR ({{ inputs.retry_errors ? 'true' : 'false' }} AND e.pers_status = 'ERROR'))
+        AND EXISTS (
+          SELECT 1 FROM {{ vars.people_table }} p
+          WHERE p.list_id = e.list_id AND p.company_id = e.company_id AND p.email_status = 'OK'
+        )
+      ORDER BY e.scrape_started_at, e.company_id
+      LIMIT {{ inputs.batch_size }}
+
+  - id: run_batch
+    type: io.kestra.plugin.scripts.python.Commands
+    runIf: "{{ (outputs.export_companies.rowCount ?? 0) > 0 }}"
+    timeout: PT30M
+    containerImage: forestleads/scraper:1.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+    namespaceFiles:
+      enabled: true
+      include:
+        - scripts/batch_s4_personalize.py
+    inputFiles:
+      companies.csv: "{{ outputs.export_companies.uri }}"
+    outputFiles:
+      - results.csv
+    env:
+      DEEPSEEK_API_KEY: "{{ secret('DEEPSEEK_API_KEY') }}"
+    commands:
+      - >-
+        python scripts/batch_s4_personalize.py --input-csv companies.csv --out-csv results.csv
+        --batch-id {{ execution.id }} --list-id {{ inputs.list_id }}
+        --profile {{ outputs.resolve_profile.row.effective_profile }}
+        --concurrency {{ inputs.concurrency }}
+
+  - id: load_stage
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    runIf: "{{ (outputs.export_companies.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    from: "{{ outputs.run_batch.outputFiles['results.csv'] }}"
+    table: "{{ vars.stage_table }}"
+    format: CSV
+    header: true
+    columns:
+      - batch_id
+      - list_id
+      - company_id
+      - pers_status
+      - personalization
+      - personalization_source
+      - case_study_line
+      - achievement_line
+      - target_icp
+      - variable_1
+      - research_json
+      - pers_input_tokens
+      - pers_output_tokens
+      - pers_cost_usd
+      - pers_error
+      - started_at
+      - finished_at
+
+  - id: apply_stage
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ (outputs.export_companies.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+    sql: |
+      WITH popped AS (
+        DELETE FROM {{ vars.stage_table }}
+        WHERE batch_id = :batch_id
+        RETURNING *
+      )
+      UPDATE {{ vars.results_table }} e SET
+        pers_status = s.pers_status,
+        personalization = NULLIF(s.personalization, ''),
+        personalization_source = NULLIF(s.personalization_source, ''),
+        case_study_line = NULLIF(s.case_study_line, ''),
+        achievement_line = NULLIF(s.achievement_line, ''),
+        target_icp = NULLIF(s.target_icp, ''),
+        variable_1 = NULLIF(s.variable_1, ''),
+        research_json = CAST(NULLIF(s.research_json, '') AS jsonb),
+        pers_input_tokens = s.pers_input_tokens,
+        pers_output_tokens = s.pers_output_tokens,
+        pers_cost_usd = s.pers_cost_usd,
+        pers_error = NULLIF(s.pers_error, ''),
+        pers_batch_id = :batch_id,
+        pers_started_at = s.started_at,
+        pers_finished_at = s.finished_at,
+        updated_at = now()
+      FROM popped s
+      WHERE e.list_id = s.list_id AND e.company_id = s.company_id

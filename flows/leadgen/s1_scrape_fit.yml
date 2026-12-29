@@ -102,6 +102,7 @@ variables:
   test_table: public.enrich_scrape_fit_test
   stage_table: public.enrich_fit_stage
   stage_full_table: public.enrich_fit_stage_full
+  icp_stage_table: public.enrich_icp_batch_stage
   target: "{{ inputs.test_mode ? vars.test_table : vars.results_table }}"
   # Copy of check_icp_fit's free_builder_hosts (keep the two lists in step). Host equals an entry or ends with "." + entry.
   free_builder_hosts:
@@ -247,9 +248,109 @@ tasks:
 
   # Step 3. Homepage fit check on every site that has at least 200 characters of homepage text (below that
   # check_icp_fit makes no call anyway and the answer would be "no readable website text", confidence 0.2).
+  # Fast path: single Python container batch worker for built-in profiles (check_icp_fit, check_icp_fit_electrical).
+  - id: export_home_checks
+    type: io.kestra.plugin.jdbc.postgresql.CopyOut
+    runIf: "{{ outputs.pick_companies.size > 0 and (inputs.icp_tool_flow_id == 'check_icp_fit' or inputs.icp_tool_flow_id == 'check_icp_fit_electrical') }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    format: CSV
+    header: true
+    sql: |
+      SELECT company_id,
+             lower(btrim(domain)) AS domain,
+             COALESCE(company, '') AS company,
+             COALESCE(NULLIF(btrim(home_text), ''), ' ') AS site_text,
+             0 AS icp_home_cost_usd
+      FROM {{ vars.stage_table }}
+      WHERE batch_id = '{{ execution.id | replace({"'": "''"}) }}'
+        AND outcome = 'HOME_OK'
+        AND home_chars >= 200
+      ORDER BY company_id
+
+  - id: run_home_batch
+    type: io.kestra.plugin.scripts.python.Commands
+    runIf: "{{ (outputs.export_home_checks.rowCount ?? 0) > 0 }}"
+    timeout: PT30M
+    containerImage: forestleads/scraper:1.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+    namespaceFiles:
+      enabled: true
+      include:
+        - scripts/batch_s2_icp.py
+    inputFiles:
+      companies.csv: "{{ outputs.export_home_checks.uri }}"
+    outputFiles:
+      - home_icp.csv
+    env:
+      TREG_TOKEN: "{{ secret('TREG_TOKEN') }}"
+    commands:
+      - >-
+        python scripts/batch_s2_icp.py --input-csv companies.csv --out-csv home_icp.csv
+        --batch-id {{ execution.id }}-home --list-id {{ inputs.list_id }}
+        --profile {{ inputs.icp_tool_flow_id }} --concurrency {{ inputs.jev_concurrency }}
+
+  - id: load_home_batch
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    runIf: "{{ (outputs.export_home_checks.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    from: "{{ outputs.run_home_batch.outputFiles['home_icp.csv'] }}"
+    table: "{{ vars.icp_stage_table }}"
+    format: CSV
+    header: true
+    columns:
+      - batch_id
+      - list_id
+      - company_id
+      - icp_status
+      - icp_fit
+      - icp_confidence
+      - icp_gate
+      - icp_reason
+      - icp_primary_service
+      - icp_answers
+      - icp_cost_usd
+      - icp_error
+      - started_at
+      - finished_at
+
+  - id: apply_home_batch
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ (outputs.export_home_checks.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+      icp_batch_id: "{{ execution.id }}-home"
+    sql: |
+      WITH popped AS (
+        DELETE FROM {{ vars.icp_stage_table }}
+        WHERE batch_id = :icp_batch_id
+        RETURNING *
+      )
+      UPDATE {{ vars.stage_table }} st SET
+        h_status = s.icp_status,
+        h_fit = s.icp_fit,
+        h_confidence = s.icp_confidence,
+        h_gate = NULLIF(s.icp_gate, ''),
+        h_reason = NULLIF(s.icp_reason, ''),
+        h_service = NULLIF(s.icp_primary_service, ''),
+        h_answers = CAST(NULLIF(s.icp_answers, '') AS jsonb),
+        h_cost = s.icp_cost_usd,
+        h_error = NULLIF(s.icp_error, '')
+      FROM popped s
+      WHERE st.batch_id = :batch_id AND st.company_id = s.company_id
+
+  # Custom-profile fallback path (per-row subflow) when icp_tool_flow_id is not a built-in batch profile.
   - id: pick_home_checks
     type: io.kestra.plugin.jdbc.postgresql.Query
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ outputs.pick_companies.size > 0 and (inputs.icp_tool_flow_id != 'check_icp_fit' and inputs.icp_tool_flow_id != 'check_icp_fit_electrical') }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -264,7 +365,7 @@ tasks:
 
   - id: home_check_each
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ (outputs.pick_home_checks.size ?? 0) > 0 }}"
+    runIf: "{{ (outputs.pick_home_checks.size ?? 0) > 0 and (inputs.icp_tool_flow_id != 'check_icp_fit' and inputs.icp_tool_flow_id != 'check_icp_fit_electrical') }}"
     values: "{{ outputs.pick_home_checks.rows | toJson }}"
     concurrencyLimit: "{{ inputs.jev_concurrency }}"
     transmitFailed: false
@@ -865,9 +966,115 @@ tasks:
 
   # Step 8. Full-text fit check for every row of this batch that was scraped OK and has no ICP result yet
   # (same as s2_icp_companies, limited to this batch).
+  # Fast path: single Python container batch worker for built-in profiles (check_icp_fit, check_icp_fit_electrical).
+  - id: export_full_checks
+    type: io.kestra.plugin.jdbc.postgresql.CopyOut
+    runIf: "{{ outputs.pick_companies.size > 0 and (inputs.icp_tool_flow_id == 'check_icp_fit' or inputs.icp_tool_flow_id == 'check_icp_fit_electrical') }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    format: CSV
+    header: true
+    sql: |
+      SELECT company_id,
+             lower(btrim(domain)) AS domain,
+             COALESCE(company, '') AS company,
+             COALESCE(NULLIF(btrim(site_text), ''), ' ') AS site_text,
+             COALESCE(icp_home_cost_usd, 0) AS icp_home_cost_usd
+      FROM {{ render(vars.target) }}
+      WHERE list_id = {{ inputs.list_id }}
+        AND scrape_batch_id = '{{ execution.id | replace({"'": "''"}) }}'
+        AND scrape_status = 'OK'
+        AND icp_status IS NULL
+      ORDER BY company_id
+
+  - id: run_full_batch
+    type: io.kestra.plugin.scripts.python.Commands
+    runIf: "{{ (outputs.export_full_checks.rowCount ?? 0) > 0 }}"
+    timeout: PT30M
+    containerImage: forestleads/scraper:1.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+    namespaceFiles:
+      enabled: true
+      include:
+        - scripts/batch_s2_icp.py
+    inputFiles:
+      companies.csv: "{{ outputs.export_full_checks.uri }}"
+    outputFiles:
+      - full_icp.csv
+    env:
+      TREG_TOKEN: "{{ secret('TREG_TOKEN') }}"
+    commands:
+      - >-
+        python scripts/batch_s2_icp.py --input-csv companies.csv --out-csv full_icp.csv
+        --batch-id {{ execution.id }}-full --list-id {{ inputs.list_id }}
+        --profile {{ inputs.icp_tool_flow_id }} --concurrency {{ inputs.jev_concurrency }}
+
+  - id: load_full_batch
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    runIf: "{{ (outputs.export_full_checks.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    from: "{{ outputs.run_full_batch.outputFiles['full_icp.csv'] }}"
+    table: "{{ vars.icp_stage_table }}"
+    format: CSV
+    header: true
+    columns:
+      - batch_id
+      - list_id
+      - company_id
+      - icp_status
+      - icp_fit
+      - icp_confidence
+      - icp_gate
+      - icp_reason
+      - icp_primary_service
+      - icp_answers
+      - icp_cost_usd
+      - icp_error
+      - started_at
+      - finished_at
+
+  - id: apply_full_batch
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ (outputs.export_full_checks.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+      icp_batch_id: "{{ execution.id }}-full"
+    sql: |
+      WITH popped AS (
+        DELETE FROM {{ vars.icp_stage_table }}
+        WHERE batch_id = :icp_batch_id
+        RETURNING *
+      )
+      UPDATE {{ render(vars.target) }} e SET
+        icp_status = s.icp_status,
+        icp_fit = s.icp_fit,
+        icp_confidence = s.icp_confidence,
+        icp_gate = NULLIF(s.icp_gate, ''),
+        icp_reason = NULLIF(s.icp_reason, ''),
+        icp_primary_service = NULLIF(s.icp_primary_service, ''),
+        icp_answers = CAST(NULLIF(s.icp_answers, '') AS jsonb),
+        icp_cost_usd = s.icp_cost_usd,
+        icp_error = NULLIF(s.icp_error, ''),
+        icp_batch_id = :batch_id,
+        icp_started_at = s.started_at,
+        icp_finished_at = s.finished_at,
+        fit_path = CASE WHEN e.scrape_method = 'treg' THEN 'treg_full' ELSE 'full_read' END,
+        updated_at = now()
+      FROM popped s
+      WHERE e.list_id = s.list_id AND e.company_id = s.company_id
+
+  # Custom-profile fallback path (per-row subflow) when icp_tool_flow_id is not a built-in batch profile.
   - id: pick_full_checks
     type: io.kestra.plugin.jdbc.postgresql.Query
-    runIf: "{{ outputs.pick_companies.size > 0 }}"
+    runIf: "{{ outputs.pick_companies.size > 0 and (inputs.icp_tool_flow_id != 'check_icp_fit' and inputs.icp_tool_flow_id != 'check_icp_fit_electrical') }}"
     url: "{{ vars.jdbc_url }}"
     username: "{{ secret('LEADSDB_USER') }}"
     password: "{{ secret('LEADSDB_PASSWORD') }}"
@@ -886,7 +1093,7 @@ tasks:
 
   - id: full_check_each
     type: io.kestra.plugin.core.flow.Loop
-    runIf: "{{ (outputs.pick_full_checks.size ?? 0) > 0 }}"
+    runIf: "{{ (outputs.pick_full_checks.size ?? 0) > 0 and (inputs.icp_tool_flow_id != 'check_icp_fit' and inputs.icp_tool_flow_id != 'check_icp_fit_electrical') }}"
     values: "{{ outputs.pick_full_checks.rows | toJson }}"
     concurrencyLimit: "{{ inputs.jev_concurrency }}"
     transmitFailed: false

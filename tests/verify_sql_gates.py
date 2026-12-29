@@ -646,6 +646,178 @@ def check_s1b_decoupled() -> None:
         """)
 
 
+def e2e_conveyor_smoke() -> None:
+    """Task 8 E2E live conveyor check: S1 (s1_scrape_fit) -> S1b -> S2_batch -> S3_batch -> S4_batch -> S5 -> S6 dry_run."""
+    import time
+
+    lid = setup_fixture()
+    e2e_bucket = "ci-e2e"
+    try:
+        # Assert unlogged batch staging tables exist
+        stg = psql_json("""
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_name IN ('enrich_icp_batch_stage', 'enrich_email_batch_stage', 'enrich_pers_batch_stage')
+        ORDER BY table_name;
+        """)
+        assert len(stg) == 3, f"Expected 3 batch staging tables from 014_batch_worker_stages.sql, got {stg}"
+
+        # Seed 4 companies into ci-e2e:
+        # 1) gamma-free.wixsite.com (free builder -> free_builder)
+        # 2) basecamp.com (SaaS -> homepage early_stop via batch_s2_icp)
+        # 3) example.com (thin homepage -> FALLBACK -> s1b_treg_fallback -> s2_icp_batch)
+        # 4) knightbrands.com (existing contact_id=437440 -> ICP fit -> s3_email_batch -> s4_personalize_batch -> s5 -> s6 dry_run)
+        psql(f"""
+        DELETE FROM public.enrich_conveyor WHERE list_id = {lid};
+        DELETE FROM public.enrich_people WHERE list_id = {lid};
+        DELETE FROM public.enrich_companies WHERE list_id = {lid};
+        DELETE FROM public.list_members WHERE list_id = {lid} AND bucket = '{e2e_bucket}';
+
+        INSERT INTO public.companies (domain, name) VALUES
+          ('basecamp.com', 'Basecamp'),
+          ('example.com', 'Example Domain')
+        ON CONFLICT (domain) DO NOTHING;
+
+        WITH c_bc AS (SELECT id FROM public.companies WHERE domain = 'basecamp.com'),
+             c_ex AS (SELECT id FROM public.companies WHERE domain = 'example.com'),
+             ins_ct AS (
+               INSERT INTO public.contacts (company_id, first_name, last_name, full_name, title, lead_list)
+               SELECT c_bc.id, 'Jason', 'Fried', 'Jason Fried', 'CEO', '{FIXTURE_LIST_NAME}_e2e' FROM c_bc
+               UNION ALL
+               SELECT c_ex.id, 'iana', 'Admin', 'IANA Admin', 'Owner', '{FIXTURE_LIST_NAME}_e2e' FROM c_ex
+               RETURNING id
+             )
+        INSERT INTO public.list_members (list_id, contact_id, bucket)
+        SELECT {lid}, id, '{e2e_bucket}' FROM ins_ct
+        ON CONFLICT (list_id, contact_id) DO UPDATE SET bucket = EXCLUDED.bucket;
+
+        INSERT INTO public.list_members (list_id, contact_id, bucket)
+        SELECT {lid}, ct.id, '{e2e_bucket}'
+        FROM public.contacts ct
+        JOIN public.companies co ON co.id = ct.company_id
+        WHERE (ct.lead_list = '{FIXTURE_LIST_NAME}' AND co.domain = 'gamma-free.wixsite.com')
+           OR ct.id = 437440
+        ON CONFLICT (list_id, contact_id) DO UPDATE SET bucket = EXCLUDED.bucket;
+        """)
+
+        r_on = kd.run_flow(
+            "forestleads.leadgen",
+            "conveyor_control",
+            {
+                "list_id": lid,
+                "action": "on",
+                "bucket": e2e_bucket,
+                "s1_flow_id": "s1_scrape_fit",
+                "icp_tool_flow_id": "check_icp_fit",
+                "s2_flow_id": "s2_icp_batch",
+                "s3_flow_id": "s3_email_batch",
+                "s4_flow_id": "s4_personalize_batch",
+                "email_cap_usd": 0.08,
+                "personalize_cap_usd": 0.05,
+                "exclude_list_id": 80,
+            },
+        )
+        assert r_on["state"] == "SUCCESS", f"conveyor_control on failed: {r_on}"
+
+        cv_cfg = psql_json(
+            f"SELECT s1_flow_id, s2_flow_id, s3_flow_id, s4_flow_id FROM public.enrich_conveyor WHERE list_id = {lid};"
+        )[0]
+        assert cv_cfg == {
+            "s1_flow_id": "s1_scrape_fit",
+            "s2_flow_id": "s2_icp_batch",
+            "s3_flow_id": "s3_email_batch",
+            "s4_flow_id": "s4_personalize_batch",
+        }, f"Unexpected conveyor flow IDs: {cv_cfg}"
+
+        psql(f"UPDATE public.enrich_conveyor SET idle_checks = 1 WHERE list_id = {lid};")
+
+        # Drive/monitor conveyor stages through to completion (nudges already fire async; step through stages cleanly
+        # so we don't wait 2+ minutes on cron tick boundaries for final idle confirmation).
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            cv_now = psql_json(f"SELECT enabled, stop_reason FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+            if not cv_now["enabled"]:
+                break
+            for stg_flow in ("conveyor_s1", "conveyor_s1b", "conveyor_s2", "conveyor_s3", "conveyor_s4", "conveyor_s5"):
+                kd.run_flow("forestleads.leadgen", stg_flow, {}, timeout_s=180)
+                cv_now = psql_json(f"SELECT enabled, stop_reason FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+                if not cv_now["enabled"]:
+                    break
+            time.sleep(1.0)
+
+        cv_end = psql_json(f"SELECT enabled, stop_reason FROM public.enrich_conveyor WHERE list_id = {lid};")[0]
+        assert cv_end["enabled"] is False and cv_end["stop_reason"] == "done", f"Expected conveyor done, got {cv_end}"
+
+        ec_rows = psql_json(
+            f"SELECT domain, scrape_status, scrape_method, icp_status, icp_fit, fit_path, pers_status, target_icp, variable_1, "
+            f"COALESCE(scrape_cost_usd,0) + COALESCE(icp_cost_usd,0) + COALESCE(pers_cost_usd,0) AS co_cost "
+            f"FROM public.enrich_companies WHERE list_id = {lid} ORDER BY domain;"
+        )
+        by_dom = {r["domain"]: r for r in ec_rows}
+        assert len(by_dom) == 4, f"Expected 4 companies processed, got {by_dom}"
+        for dom, r in by_dom.items():
+            assert r["scrape_status"] != "ERROR" and r["icp_status"] == "OK" and r["pers_status"] != "ERROR", (
+                f"Unexpected error on {dom}: {r}"
+            )
+        assert by_dom["gamma-free.wixsite.com"]["fit_path"] == "free_builder", by_dom
+        assert by_dom["basecamp.com"]["fit_path"] == "early_stop", by_dom["basecamp.com"]
+        assert by_dom["example.com"]["scrape_method"] == "treg", by_dom["example.com"]
+        assert by_dom["knightbrands.com"]["icp_fit"] is True, by_dom["knightbrands.com"]
+        assert by_dom["knightbrands.com"]["pers_status"] == "OK", by_dom["knightbrands.com"]
+        assert (by_dom["knightbrands.com"]["target_icp"] or "").strip(), by_dom["knightbrands.com"]
+        assert (by_dom["knightbrands.com"]["variable_1"] or "").strip(), by_dom["knightbrands.com"]
+
+        ep_rows = psql_json(
+            f"SELECT contact_id, email_status, final_email, final_status, COALESCE(email_cost_usd,0) AS em_cost "
+            f"FROM public.enrich_people WHERE list_id = {lid};"
+        )
+        assert len(ep_rows) >= 1, f"Expected enrich_people row for knightbrands, got {ep_rows}"
+        kb_ep = [r for r in ep_rows if r["contact_id"] == 437440][0]
+        assert kb_ep["email_status"] == "OK" and kb_ep["final_status"] == "READY", kb_ep
+
+        # Verify staging tables left completely clean for this list
+        leftover = psql_json(f"""
+        SELECT
+          (SELECT count(*) FROM public.enrich_icp_batch_stage WHERE list_id = {lid}) AS icp_left,
+          (SELECT count(*) FROM public.enrich_email_batch_stage WHERE list_id = {lid}) AS em_left,
+          (SELECT count(*) FROM public.enrich_pers_batch_stage WHERE list_id = {lid}) AS pers_left;
+        """)[0]
+        assert leftover == {"icp_left": 0, "em_left": 0, "pers_left": 0}, f"Leftover staging rows: {leftover}"
+
+        total_cost = sum(float(r["co_cost"] or 0) for r in ec_rows) + sum(float(r["em_cost"] or 0) for r in ep_rows)
+        assert total_cost <= 0.10, f"E2E smoke spend ${total_cost:.4f} exceeded $0.10 cap!"
+
+        # Verify S6 push dry_run emits Target ICP and Variable 1
+        r_s6 = kd.run_flow(
+            "forestleads.leadgen",
+            "s6_push_instantly",
+            {"list_id": lid, "campaign_id": "00000000-0000-0000-0000-000000000000", "dry_run": True},
+        )
+        assert r_s6["state"] == "SUCCESS", f"s6 dry_run failed: {r_s6}"
+        sample_leads = None
+        for entry in r_s6["logs"]:
+            msg = entry.get("message") or ""
+            if "SAMPLE_LEADS " in msg:
+                sample_leads = json.loads(msg.split("SAMPLE_LEADS ", 1)[1])
+            elif "SAMPLE_LEADS=" in msg:
+                sample_leads = json.loads(msg.split("SAMPLE_LEADS=", 1)[1])
+        assert sample_leads and len(sample_leads) == 1, f"Expected 1 lead in S6 dry_run, got {sample_leads}"
+        cv_vars = sample_leads[0]["custom_variables"]
+        assert cv_vars.get("Target ICP") and cv_vars.get("Variable 1"), f"Missing custom_variables in S6: {cv_vars}"
+
+        print(f"E2E CONVEYOR SMOKE PASSED: 4/4 companies, 1 READY lead, S6 Target ICP={cv_vars['Target ICP']!r}, total_cost=${total_cost:.6f}")
+    finally:
+        psql(f"""
+        DELETE FROM public.enrich_conveyor WHERE list_id = {lid};
+        DELETE FROM public.enrich_people WHERE list_id = {lid};
+        DELETE FROM public.enrich_companies WHERE list_id = {lid};
+        DELETE FROM public.list_members WHERE list_id = {lid} AND bucket = '{e2e_bucket}';
+        DELETE FROM public.contacts WHERE lead_list = '{FIXTURE_LIST_NAME}_e2e';
+        DELETE FROM public.companies WHERE domain IN ('basecamp.com', 'example.com')
+          AND NOT EXISTS (SELECT 1 FROM public.contacts ct WHERE ct.company_id = public.companies.id);
+        """)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--setup-fixture", action="store_true")
@@ -657,6 +829,7 @@ def main() -> int:
     ap.add_argument("--check-isolation", action="store_true")
     ap.add_argument("--probe-s1-testmode", action="store_true")
     ap.add_argument("--check-s1b-decoupled", action="store_true")
+    ap.add_argument("--e2e-conveyor-smoke", action="store_true")
     args = ap.parse_args()
 
     ran = False
@@ -683,6 +856,9 @@ def main() -> int:
         ran = True
     if args.check_s1b_decoupled:
         check_s1b_decoupled()
+        ran = True
+    if args.e2e_conveyor_smoke:
+        e2e_conveyor_smoke()
         ran = True
     if args.cleanup_fixture:
         cleanup_fixture()

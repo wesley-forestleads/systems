@@ -1,0 +1,329 @@
+id: s3_email_batch
+namespace: forestleads.leadgen
+
+description: |
+  Stage 3 (batch worker): finds and verifies emails for up to batch_size contacts in a single Python container
+  (scripts/batch_s3_email.py on forestleads/scraper:1.0) using Bouncer's v1.1 Batch Verification API
+  (/v1.1/email/verify/batch) + concurrent TryKitt lookups + CopyOut/CopyIn bulk upserts.
+  Includes the incremental EXISTS short-circuit on pre-email person deduplication and the account-scoped + same-human
+  colleague guard.
+  1-column rollback: UPDATE public.enrich_conveyor SET s3_flow_id = 's3_email_people' WHERE list_id = <id>;
+
+concurrency:
+  behavior: QUEUE
+  limit: 1
+
+labels:
+  stage: s3
+  pipeline: leadgen
+
+inputs:
+  - id: list_id
+    type: INT
+    defaults: 75
+    description: List to enrich.
+
+  - id: bucket
+    type: STRING
+    defaults: dify-enriched
+    description: Work-set bucket.
+
+  - id: batch_size
+    type: INT
+    defaults: 250
+    description: Maximum contacts per batch.
+
+  - id: concurrency
+    type: INT
+    defaults: 16
+    description: Concurrent HTTP requests inside the batch worker.
+
+  - id: retry_errors
+    type: BOOL
+    defaults: false
+    description: When true, also re-pick ERROR rows.
+
+  - id: exclude_list_id
+    type: INT
+    defaults: 80
+    description: Global exclude list id (80 for Forest Leads; 0 disables exclusion).
+
+variables:
+  jdbc_url: "jdbc:postgresql://leadsdb-postgres:5432/leads"
+  results_table: public.enrich_people
+  companies_table: public.enrich_companies
+  stage_table: public.enrich_email_batch_stage
+
+tasks:
+  # Step 0. Incremental pre-email dedupe (fast EXISTS short-circuit skips the full-list regex scan when no new contacts are pending).
+  - id: dedupe_people
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    fetchType: FETCH_ONE
+    parameters:
+      list_id: "{{ inputs.list_id }}"
+      bucket: "{{ inputs.bucket }}"
+      exclude_list_id: "{{ inputs.exclude_list_id }}"
+    sql: |
+      WITH need_check AS (
+        SELECT EXISTS (
+          SELECT 1 FROM public.list_members lm
+          JOIN public.contacts ct ON ct.id = lm.contact_id
+          JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+          LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
+          WHERE lm.list_id = CAST(:list_id AS bigint) AND lm.bucket = :bucket
+            AND ec.icp_status = 'OK' AND ec.icp_fit = true AND ep.contact_id IS NULL
+        ) AS yes
+      ),
+      m AS (
+        SELECT lm.contact_id, ct.company_id, (lm.bucket = :bucket) AS in_bucket,
+               lower(regexp_replace(btrim(COALESCE(ct.first_name, '')), '[^[:alpha:]]', '', 'g')) AS fn,
+               lower(regexp_replace(btrim(COALESCE(ct.last_name,  '')), '[^[:alpha:]]', '', 'g')) AS ln,
+               (btrim(COALESCE(ep.final_email, '')) <> '' OR btrim(COALESCE(lm.bitscale_final_email, '')) <> '') AS has_result,
+               EXISTS (SELECT 1 FROM public.contact_emails ce
+                       WHERE ce.contact_id = ct.id AND ce.is_primary AND ce.kind = 'work' AND btrim(ce.email) <> '') AS has_apollo,
+               (btrim(COALESCE(ct.title, '')) <> '') AS has_title,
+               (ec.icp_status = 'OK' AND ec.icp_fit = true) AS reaches_s3,
+               (ep.contact_id IS NOT NULL) AS has_row
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        LEFT JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+        LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = lm.contact_id
+        WHERE (SELECT yes FROM need_check)
+          AND lm.list_id = CAST(:list_id AS bigint)
+          AND (CAST(:exclude_list_id AS bigint) <= 0 OR NOT EXISTS (SELECT 1 FROM public.list_members x
+                          WHERE x.list_id = CAST(:exclude_list_id AS bigint) AND x.contact_id = lm.contact_id))
+      ),
+      r1 AS (
+        SELECT contact_id, row_number() OVER w AS rk, first_value(contact_id) OVER w AS keeper_id
+        FROM m
+        WHERE fn <> '' AND ln <> '' AND company_id IS NOT NULL AND (reaches_s3 OR has_result)
+        WINDOW w AS (PARTITION BY company_id, fn, ln ORDER BY has_result DESC, has_apollo DESC, has_title DESC, contact_id)
+      ),
+      r2 AS (
+        SELECT a.contact_id, min(b.contact_id) AS keeper_id
+        FROM m a
+        JOIN m b ON b.company_id = a.company_id AND b.fn = a.fn AND b.ln <> '' AND b.contact_id <> a.contact_id
+                AND (b.reaches_s3 OR b.has_result)
+        WHERE a.fn <> '' AND a.ln = '' AND NOT a.has_apollo AND a.company_id IS NOT NULL
+        GROUP BY a.contact_id
+      ),
+      losers AS (
+        SELECT contact_id, keeper_id FROM r1 WHERE rk > 1
+        UNION
+        SELECT contact_id, keeper_id FROM r2
+      ),
+      todo AS (
+        SELECT l.contact_id, l.keeper_id, m.company_id
+        FROM losers l JOIN m ON m.contact_id = l.contact_id
+        WHERE m.reaches_s3 AND m.in_bucket AND NOT m.has_row
+      ),
+      ins AS (
+        INSERT INTO {{ vars.results_table }} (list_id, contact_id, company_id, email_status, stop_reason, email_error, updated_at)
+        SELECT CAST(:list_id AS bigint), t.contact_id, t.company_id, 'STOPPED', 'duplicate person',
+               'duplicate of contact ' || t.keeper_id, now()
+        FROM todo t
+        ON CONFLICT (list_id, contact_id) DO NOTHING
+        RETURNING 1
+      )
+      SELECT (SELECT count(*) FROM todo) AS candidates, (SELECT count(*) FROM ins) AS stopped
+
+  - id: export_contacts
+    type: io.kestra.plugin.jdbc.postgresql.CopyOut
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    format: CSV
+    header: true
+    sql: |
+      SELECT
+        ct.id AS contact_id,
+        ct.company_id AS company_id,
+        COALESCE(ct.first_name, '') AS first_name,
+        COALESCE(ct.last_name, '') AS last_name,
+        COALESCE(ct.full_name, '') AS full_name,
+        COALESCE(ct.linkedin_url, '') AS linkedin_url,
+        lower(btrim(ec.domain)) AS domain,
+        COALESCE(ae.email, '') AS apollo_email
+      FROM public.list_members lm
+      JOIN public.contacts ct ON ct.id = lm.contact_id
+      JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+      LEFT JOIN LATERAL (
+        SELECT btrim(ce.email) AS email
+        FROM public.contact_emails ce
+        WHERE ce.contact_id = ct.id AND ce.is_primary = true AND ce.kind = 'work'
+          AND ce.email IS NOT NULL AND btrim(ce.email) <> ''
+        ORDER BY ce.id LIMIT 1
+      ) ae ON true
+      LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
+      WHERE lm.list_id = {{ inputs.list_id }}
+        AND lm.bucket = '{{ inputs.bucket | replace({"'": "''"}) }}'
+        AND ec.icp_status = 'OK'
+        AND ec.icp_fit = true
+        AND ({{ inputs.exclude_list_id }} <= 0 OR NOT EXISTS (
+          SELECT 1 FROM public.list_members x
+          WHERE x.list_id = {{ inputs.exclude_list_id }} AND x.contact_id = lm.contact_id
+        ))
+        AND (
+          ep.contact_id IS NULL
+          OR ({{ inputs.retry_errors ? 'true' : 'false' }} AND ep.email_status = 'ERROR')
+          OR (ep.email_status IS NULL AND ep.email_retries > 0)
+        )
+      ORDER BY ct.id
+      LIMIT {{ inputs.batch_size }}
+
+  # Export existing email owners at the domains present in this batch for the in-memory colleague guard
+  - id: export_taken
+    type: io.kestra.plugin.jdbc.postgresql.CopyOut
+    runIf: "{{ (outputs.export_contacts.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    format: CSV
+    header: true
+    sql: |
+      WITH batch_domains AS (
+        SELECT DISTINCT lower(btrim(ec.domain)) AS domain
+        FROM public.list_members lm
+        JOIN public.contacts ct ON ct.id = lm.contact_id
+        JOIN {{ vars.companies_table }} ec ON ec.list_id = lm.list_id AND ec.company_id = ct.company_id
+        LEFT JOIN {{ vars.results_table }} ep ON ep.list_id = lm.list_id AND ep.contact_id = ct.id
+        WHERE lm.list_id = {{ inputs.list_id }}
+          AND lm.bucket = '{{ inputs.bucket | replace({"'": "''"}) }}'
+          AND ec.icp_status = 'OK' AND ec.icp_fit = true
+          AND (ep.contact_id IS NULL OR ({{ inputs.retry_errors ? 'true' : 'false' }} AND ep.email_status = 'ERROR') OR (ep.email_status IS NULL AND ep.email_retries > 0))
+        LIMIT 1000
+      ),
+      target_acct AS (
+        SELECT account_id FROM public.lists WHERE id = {{ inputs.list_id }}
+      )
+      SELECT lower(btrim(ce.email)) AS email,
+             ce.contact_id,
+             hct.company_id,
+             COALESCE(hct.first_name, '') AS first_name,
+             COALESCE(hct.last_name, '') AS last_name
+      FROM public.contact_emails ce
+      LEFT JOIN public.contacts hct ON hct.id = ce.contact_id
+      WHERE split_part(lower(btrim(ce.email)), '@', 2) IN (SELECT domain FROM batch_domains)
+      UNION ALL
+      SELECT lower(btrim(ep.final_email)) AS email,
+             ep.contact_id,
+             hct.company_id,
+             COALESCE(hct.first_name, '') AS first_name,
+             COALESCE(hct.last_name, '') AS last_name
+      FROM public.enrich_people ep
+      JOIN public.lists lep ON lep.id = ep.list_id
+      LEFT JOIN public.contacts hct ON hct.id = ep.contact_id
+      WHERE ep.final_email IS NOT NULL
+        AND (ep.email_status = 'OK' OR ep.final_status = 'READY')
+        AND lep.account_id = (SELECT account_id FROM target_acct)
+        AND split_part(lower(btrim(ep.final_email)), '@', 2) IN (SELECT domain FROM batch_domains)
+
+  - id: run_batch
+    type: io.kestra.plugin.scripts.python.Commands
+    runIf: "{{ (outputs.export_contacts.rowCount ?? 0) > 0 }}"
+    timeout: PT30M
+    containerImage: forestleads/scraper:1.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+    namespaceFiles:
+      enabled: true
+      include:
+        - scripts/batch_s3_email.py
+    inputFiles:
+      contacts.csv: "{{ outputs.export_contacts.uri }}"
+      taken.csv: "{{ outputs.export_taken.uri }}"
+    outputFiles:
+      - results.csv
+    env:
+      BOUNCER_API_KEY: "{{ secret('BOUNCER_API_KEY') }}"
+      TRYKITT_API_KEY: "{{ secret('TRYKITT_API_KEY') }}"
+    commands:
+      - >-
+        python scripts/batch_s3_email.py --contacts-csv contacts.csv --taken-csv taken.csv
+        --out-csv results.csv --batch-id {{ execution.id }} --list-id {{ inputs.list_id }}
+        --concurrency {{ inputs.concurrency }}
+
+  - id: load_stage
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    runIf: "{{ (outputs.export_contacts.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    from: "{{ outputs.run_batch.outputFiles['results.csv'] }}"
+    table: "{{ vars.stage_table }}"
+    format: CSV
+    header: true
+    columns:
+      - batch_id
+      - list_id
+      - contact_id
+      - company_id
+      - email_status
+      - final_email
+      - email_source
+      - stop_reason
+      - apollo_email
+      - apollo_status
+      - apollo_reason
+      - trykitt_email
+      - trykitt_status
+      - is_accept_all
+      - bouncer_calls
+      - trykitt_calls
+      - email_cost_usd
+      - email_error
+      - started_at
+      - finished_at
+
+  - id: apply_stage
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    runIf: "{{ (outputs.export_contacts.rowCount ?? 0) > 0 }}"
+    url: "{{ vars.jdbc_url }}"
+    username: "{{ secret('LEADSDB_USER') }}"
+    password: "{{ secret('LEADSDB_PASSWORD') }}"
+    parameters:
+      batch_id: "{{ execution.id }}"
+    sql: |
+      WITH popped AS (
+        DELETE FROM {{ vars.stage_table }}
+        WHERE batch_id = :batch_id
+        RETURNING *
+      )
+      INSERT INTO {{ vars.results_table }} (
+        list_id, contact_id, company_id, email_status, final_email, email_source, stop_reason,
+        apollo_email, apollo_status, apollo_reason, trykitt_email, trykitt_status, is_accept_all,
+        bouncer_calls, trykitt_calls, email_cost_usd, email_error,
+        email_batch_id, email_started_at, email_finished_at, updated_at
+      )
+      SELECT
+        s.list_id, s.contact_id, s.company_id, s.email_status,
+        NULLIF(s.final_email, ''), NULLIF(s.email_source, ''), NULLIF(s.stop_reason, ''),
+        NULLIF(s.apollo_email, ''), NULLIF(s.apollo_status, ''), NULLIF(s.apollo_reason, ''),
+        NULLIF(s.trykitt_email, ''), NULLIF(s.trykitt_status, ''), s.is_accept_all,
+        s.bouncer_calls, s.trykitt_calls, s.email_cost_usd, NULLIF(s.email_error, ''),
+        :batch_id, s.started_at, s.finished_at, now()
+      FROM popped s
+      ON CONFLICT (list_id, contact_id) DO UPDATE SET
+        company_id = EXCLUDED.company_id,
+        email_status = EXCLUDED.email_status,
+        final_email = EXCLUDED.final_email,
+        email_source = EXCLUDED.email_source,
+        stop_reason = EXCLUDED.stop_reason,
+        apollo_email = EXCLUDED.apollo_email,
+        apollo_status = EXCLUDED.apollo_status,
+        apollo_reason = EXCLUDED.apollo_reason,
+        trykitt_email = EXCLUDED.trykitt_email,
+        trykitt_status = EXCLUDED.trykitt_status,
+        is_accept_all = EXCLUDED.is_accept_all,
+        bouncer_calls = EXCLUDED.bouncer_calls,
+        trykitt_calls = EXCLUDED.trykitt_calls,
+        email_cost_usd = EXCLUDED.email_cost_usd,
+        email_error = EXCLUDED.email_error,
+        email_batch_id = EXCLUDED.email_batch_id,
+        email_started_at = EXCLUDED.email_started_at,
+        email_finished_at = EXCLUDED.email_finished_at,
+        updated_at = now()

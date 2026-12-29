@@ -249,7 +249,7 @@ def main() -> int:
             target = REPO_ROOT / rel
             if rel.startswith(("flows/", "system-flows/")):
                 deploy_flow(target)
-            elif rel.startswith("scripts/plain_fetch"):
+            elif rel.startswith("scripts/") and rel.endswith(".py"):
                 upload_ns_file("forestleads.leadgen", rel, target)
         return 0
 
